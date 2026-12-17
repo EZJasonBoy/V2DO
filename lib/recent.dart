@@ -5,6 +5,7 @@ import 'forum.dart';
 import 'session.dart';
 import 'profile.dart';
 import 'account.dart';
+import 'reading_position.dart';
 
 class RecentVisit {
   final Topic topic;
@@ -16,6 +17,17 @@ class RecentStore extends ChangeNotifier {
   static final instance = RecentStore();
   final Map<String, List<RecentVisit>> visits = {};
   final Map<String, List<ForumSection>> sections = {};
+  final positions = <String, ReadingPosition>{};
+  String positionKey(Forum forum, int topic) {
+    final user = Accounts.states[Accounts.index(forum)].value.account?.username ?? '';
+    return '${forum.host}/${Uri.encodeComponent(user.toLowerCase())}/$topic';
+  }
+  void savePosition(String key, ReadingPosition point) {
+    positions.remove(key);
+    if (!point.isBody || point.offset > 0) positions[key] = point;
+    if (positions.length > 500) positions.remove(positions.keys.first);
+    changed();
+  }
   Future<void> _writes = Future.value();
   Future<void> load() async {
     try {
@@ -29,6 +41,14 @@ class RecentStore extends ChangeNotifier {
   void restore(String raw) {
     try {
       final data = jsonDecode(raw) as Map;
+      positions.clear();
+      final saved = data['positions'];
+      if (saved is Map) {
+        for (final entry in saved.entries.take(500)) {
+          final point = ReadingPosition.fromJson(entry.value);
+          if (entry.key is String && point != null) positions[entry.key] = point;
+        }
+      }
       for (final host in ['www.v2ex.com', 'linux.do']) {
         final entry = data[host] as Map? ?? {};
         visits[host] = [
@@ -56,6 +76,7 @@ class RecentStore extends ChangeNotifier {
   }
 
   String serialize() => jsonEncode({
+        'positions': positions.map((key, value) => MapEntry(key, value.toJson())),
         for (final host in ['www.v2ex.com', 'linux.do'])
           host: {
             'topics': [
@@ -128,8 +149,10 @@ class RecentPage extends StatefulWidget {
   final ValueChanged<ForumSection> choose;
   final VoidCallback back;
   final Future<void> Function() login;
+  final VoidCallback? drafts;
   const RecentPage(this.forum,
       {super.key,
+      this.drafts,
       required this.open,
       required this.choose,
       required this.back,
@@ -148,6 +171,8 @@ class _RecentPageState extends State<RecentPage> {
           Expanded(
               child: UiText('${widget.forum.name} · 最近访问',
                   style: const TextStyle(fontWeight: FontWeight.bold))),
+          if(widget.drafts!=null) TextButton(
+              onPressed: widget.drafts,child:const UiText('草稿箱')),
           IconButton(
               tooltip: uiTr(context, '收起抽屉'),
               onPressed: widget.back,
@@ -251,15 +276,18 @@ class _RecentPageState extends State<RecentPage> {
               itemBuilder: (_, i) {
                 final v = rows[i], t = v.topic;
                 final at = v.at.toLocal();
+                final position = store.positions[store.positionKey(widget.forum, t.id)];
                 return ListTile(
                     dense: true,
                     visualDensity: VisualDensity.compact,
                     title: Text(t.title,
                         maxLines: 2, overflow: TextOverflow.ellipsis),
-                    subtitle: Text(
+                    subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(
                         '${t.category} · ${t.author} · ${at.month}/${at.day} ${at.hour.toString().padLeft(2, '0')}:${at.minute.toString().padLeft(2, '0')}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis),
+                      if (position != null) UiText(position.label),
+                    ]),
                     onTap: () =>
                         widget.open(t, rows.map((v) => v.topic).toList()));
               }),
@@ -281,7 +309,8 @@ class _RemoteActivity extends StatefulWidget {
 class _RemoteActivityState extends State<_RemoteActivity> {
   final scroll = ScrollController();
   final items = <Topic>[];
-  bool busy = false, more = true, needsLogin = false;
+  bool busy = false, more = true;
+  String? accessAction;
   String? error;
   int page = 0, generation = 0;
   @override
@@ -317,7 +346,7 @@ class _RemoteActivityState extends State<_RemoteActivity> {
     setState(() {
       busy = true;
       error = null;
-      needsLogin = false;
+      accessAction = null;
     });
     try {
       final account = await AccountService(widget.forum).current();
@@ -335,7 +364,7 @@ class _RemoteActivityState extends State<_RemoteActivity> {
       if (mounted && token == generation)
         setState(() {
           error = '$e';
-          needsLogin = e is ForumError && e.needsLogin;
+          accessAction = ForumError.actionFor(e);
         });
     } finally {
       if (mounted && token == generation) setState(() => busy = false);
@@ -381,12 +410,12 @@ class _RemoteActivityState extends State<_RemoteActivity> {
                                                 const TextStyle(fontSize: 12)),
                                         TextButton(
                                             onPressed: () async {
-                                              if (needsLogin)
+                                              if (accessAction != null)
                                                 await widget.login();
                                               if (mounted) await load();
                                             },
                                             child: UiText(
-                                                needsLogin ? '登录 / 验证' : '重试'))
+                                                accessAction == null ? '重试' : widget.forum.discourse ? accessAction! : '登录 / 验证'))
                                       ])
                                     : more
                                         ? TextButton(

@@ -109,9 +109,7 @@ class TopicPublisher {
     final doc = html.parse(response.body);
     final once = doc.querySelector('input[name="once"]')?.attributes['value'];
     if (once == null || doc.querySelector('[name="title"]') == null) {
-      final problem = doc.querySelector('.problem')?.text.trim();
-      throw ForumError(problem ?? '请登录并确认账号具有发帖权限',
-          needsLogin: problem == null);
+      throw v2PageError(doc,'当前账号没有可发帖的分类');
     }
     var form = doc.querySelector('[name="title"]')!.parent;
     while (form != null && form.localName != 'form') {
@@ -173,7 +171,11 @@ class TopicPublisher {
     } catch (_) {
       final verified = await verifyPublication(baseline, title, section);
       if (verified != null) return verified;
-      throw const ForumError('发布结果未确认，请先到个人主题列表核对，避免重复发布');
+      throw const ForumError('发布结果未确认，请到个人主题列表核对，避免重复发布',uncertain:true);
+    }
+    if ([401,403,429].contains(response.status) ||
+        Session.requiresVerification(response) || Session.loginRedirect(response)) {
+      checkResponse(response);
     }
     if (forum.discourse) {
       dynamic data;
@@ -208,6 +210,6 @@ class TopicPublisher {
       final verified = await verifyPublication(baseline, title, section);
       if (verified != null) return verified;
     }
-    throw const ForumError('发布结果未确认，请到个人主题列表核对，避免重复发布');
+    throw const ForumError('发布结果未确认，请到个人主题列表核对，避免重复发布',uncertain:true);
   }
 }

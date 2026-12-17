@@ -7,6 +7,37 @@ import 'package:forum_app/session.dart';
 import 'package:forum_app/recent.dart';
 
 void main() {
+  for (final linux in [true, false]) {
+    testWidgets('Only committed topic changes request details (Linux: $linux)', (tester) async {
+      final paths = <String>[];
+      final forum = Forum(linux ? 'LINUX DO' : 'V2EX', linux ? 'linux.do' : 'www.v2ex.com', linux,
+          transport: (uri, {method = 'GET', headers = const {}, body}) async {
+        paths.add(uri.path);
+        return ForumResponse(200, linux
+            ? '{"post_stream":{"posts":[{"id":1,"post_number":1,"username":"op","cooked":"body"}]}}'
+            : '<h1>Title</h1><div class="topic_content">body</div>');
+      });
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(Session.channel, (_) async => null);
+      addTearDown(() => messenger.setMockMethodCallHandler(Session.channel, null));
+      await tester.pumpWidget(MaterialApp(home: TopicPage(forum, const Topic(2, 'Middle'),
+          sequence: const [Topic(1, 'Previous'), Topic(2, 'Middle'), Topic(3, 'Next')])));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 2));
+      final first = linux ? '/t/2.json' : '/t/2';
+      final next = linux ? '/t/3.json' : '/t/3';
+      expect(paths, [first]);
+      await tester.drag(find.byType(ListView).first, const Offset(-70, 0));
+      await tester.pumpAndSettle();
+      expect(paths, [first]);
+      await tester.drag(find.byType(ListView).first, const Offset(-280, 0));
+      await tester.pumpAndSettle();
+      expect(paths, [first, next]);
+      await tester.drag(find.byType(ListView).first, const Offset(280, 0));
+      await tester.pumpAndSettle();
+      expect(paths, [first, next]);
+    });
+  }
   testWidgets(
       'Cards follow held drag, show both neighbors and cancel without visiting them',
       (tester) async {

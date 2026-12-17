@@ -95,9 +95,16 @@ void main() {
         transport: (uri, {method = 'GET', headers = const {}, body}) async {
       calls.add('$method ${uri.path}');
       if (uri.path == '/notifications.json') {
-        expect(uri.queryParameters['offset'], '30');
+        expect(uri.queryParameters.containsKey('offset'), false);
+        if (calls.length == 1) {
+          expect(uri.queryParameters, {'limit': '30'});
+          return const ForumResponse(200,
+              '{"notifications":[{"id":9}],"load_more_notifications":"/notifications?username=a&before_created_at=2026-12-10T03%3A21%3A00.123456Z&before_id=9&limit=30"}');
+        }
+        expect(uri.queryParameters['before_created_at'], '2026-12-10T03:21:00.123456Z');
+        expect(uri.queryParameters['before_id'], '9');
         return const ForumResponse(200,
-            '{"notifications":[{"id":8,"topic_id":42,"post_number":7,"read":false,"notification_type":2,"fancy_title":"A &amp; B","data":{"display_username":"bob"}}],"total_rows_notifications":31}');
+            '{"notifications":[{"id":8,"topic_id":42,"post_number":7,"read":false,"notification_type":2,"fancy_title":"A &amp; B","data":{"display_username":"bob"}}]}');
       }
       if (uri.path == '/session/csrf.json')
         return const ForumResponse(200, '{"csrf":"fixture"}');
@@ -105,13 +112,15 @@ void main() {
       expect(jsonDecode(body!), {'id': 8});
       return const ForumResponse(200, '{"success":"OK"}');
     });
-    final service = NoticeService(forum),
-        page = await NoticeService(forum).list(page: 1);
+    final service = NoticeService(forum);
+    final first = await service.list();
+    expect(first.hasMore, true);
+    final page = await service.list(page: 1, nextPath: first.nextPath);
     expect(page.items.single.title, 'A & B');
     expect(page.items.single.topicId, 42);
     expect(page.items.single.postNumber, 7);
     expect(page.hasMore, false);
-    expect(calls.length, 1); // Merely listing never marks read.
+    expect(calls.length, 2); // Merely listing never marks read.
     await service.markRead(page.items.single);
     expect(calls.last, 'PUT /notifications/mark-read.json');
   });
@@ -144,6 +153,31 @@ void main() {
     expect(calls.last['User-Agent'], contains('Linux x86_64'));
     expect(NoticeService.v2CountOrNull('<html></html>'), isNull);
     expect(NoticeService.v2CountOrNull('<title>(7) V2EX</title>'), 7);
+  });
+  test('Linux account and badge share one read and survive a rate limit', () async {
+    final oldState = Accounts.states[1].value;
+    final oldCount = UnreadMessages.counts[1].value;
+    addTearDown(() {
+      Accounts.states[1].value = oldState;
+      UnreadMessages.counts[1].value = oldCount;
+    });
+    var calls = 0;
+    final forum = Forum('LINUX DO', 'linux.do', true,
+        transport: (uri, {method = 'GET', headers = const {}, body}) async {
+      expect(uri.path, '/session/current.json');
+      calls++;
+      return calls == 1 ? const ForumResponse(200,
+        '{"current_user":{"username":"fixture","unread_notifications":2,"unread_high_priority_notifications":1}}') :
+        const ForumResponse(429, 'limited');
+    });
+    await UnreadMessages.refreshWithAccount(forum);
+    expect(calls, 1);
+    expect(UnreadMessages.counts[1].value, 3);
+    await UnreadMessages.refreshWithAccount(forum);
+    expect(calls, 2);
+    expect(Accounts.states[1].value.label, 'fixture');
+    expect(Accounts.states[1].value.needsLogin, false);
+    expect(UnreadMessages.counts[1].value, 3);
   });
   test('A transient unread refresh failure does not erase a known badge',
       () async {

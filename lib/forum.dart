@@ -3,6 +3,7 @@ import 'package:html/parser.dart' as html;
 import 'package:html/dom.dart' as dom;
 import 'session.dart';
 import 'v2_metrics.dart';
+import 'reading_position.dart';
 
 class Topic {
   final int id, replies;
@@ -34,8 +35,8 @@ class Post {
   final int? parentId;
   final int? parentNumber;
   final String threadStyle, parentLabel, parentExcerpt, parentLink, parentHtml;
-  final bool liked;
-  final int likes;
+  final bool liked, bookmarked;
+  final int likes, votes;
   final int id, number;
   final String author, html, avatar, timeLabel;
   final DateTime? createdAt;
@@ -44,6 +45,8 @@ class Post {
       this.createdAt,
       this.timeLabel = '',
       this.liked = false,
+      this.bookmarked = false,
+      this.votes = 0,
       this.likes = 0,
       this.sourcePage = 1,
       this.threadDepth = 0,
@@ -70,7 +73,8 @@ class Discussion {
   final Post? original;
   final String body;
   final List<Post> posts;
-  final List<int> remaining;
+  final List<int> remaining, earlier, replyStream;
+  final int firstPage;
   final int page, pages;
   final bool publicApi;
   const Discussion(this.body, this.posts,
@@ -79,10 +83,14 @@ class Discussion {
       this.category = '',
       this.original,
       this.remaining = const [],
+      this.earlier = const [],
+      this.replyStream = const [],
+      this.firstPage = 1,
       this.page = 1,
       this.pages = 1,
       this.publicApi = false});
   bool get hasMore => remaining.isNotEmpty || page < pages;
+  bool get hasEarlier => firstPage > 1 || earlier.isNotEmpty;
 }
 
 class ReplyTicket {
@@ -93,6 +101,7 @@ class ReplyTicket {
 class ForumSection {
   final String id, name, kind, slug, parentName;
   final bool restricted;
+  bool matches(ForumSection? other) => other?.id == id && other?.kind == kind;
   final int count;
   const ForumSection(this.id, this.name, this.kind,
       {this.slug = '',
@@ -103,9 +112,11 @@ class ForumSection {
 
 class Forum {
   static final _categoryNames = <Requester, Map<int, String>>{};
+  void clearCategoryCache() => _categoryNames.remove(transport);
   Future<String> categoryName(dynamic id) async {
     if (id is! int) return '';
     if (!_categoryNames.containsKey(transport)) {
+      if (transport == Session.request && !Session.canRefreshInBackground(url('/site.json'))) return '';
       try {
         await sections('category');
       } catch (_) {
@@ -122,6 +133,14 @@ class Forum {
       {this.transport = Session.request});
   Uri url(String path) => Uri.https(host, '/').resolve(path);
   Uri topicUrl(int id) => url(discourse ? '/t/topic/$id' : '/t/$id');
+  Uri replyUrl(int topicId, Post reply) {
+    final topic = topicUrl(topicId);
+    if (discourse) return topic.replace(path: '${topic.path}/${reply.number}');
+    return topic.replace(
+      queryParameters: reply.sourcePage > 1 ? {'p':'${reply.sourcePage}'} : null,
+      fragment: reply.id > 0 ? 'r_${reply.id}' : 'reply${reply.number}',
+    );
+  }
   Future<ForumResponse> get(String path) => transport(url(path), headers: {
         'Accept': discourse ? 'application/json' : 'text/html,application/json'
       });
@@ -225,7 +244,7 @@ class Forum {
       if (doc.querySelector('.topic-link') == null &&
           doc.querySelector('h1') == null &&
           doc.querySelector('#TopicsNode') == null)
-        throw const ForumError('节点需要登录或验证', needsLogin: true);
+      throw v2PageError(doc);
       final maxPage = doc
           .querySelectorAll('.page_normal, .page_current')
           .map((e) => int.tryParse(e.text.trim()) ?? 1)
@@ -296,12 +315,19 @@ class Forum {
         break;
       response = await get(next.toString());
     }
-    if (section != null &&
+    if (section != null && !Session.requiresLogin(response) &&
         [403, 404].contains(response.status) &&
         response.body.trimLeft().startsWith('{')) {
       throw const ForumError('该分类或标签不存在，或当前账号没有访问权限。Lv1 / Lv2 等区域以论坛授予的权限为准。');
     }
-    final data = decodeResponse(response);
+    checkResponse(response);
+    final dynamic data;
+    try {
+      data=jsonDecode(response.body);
+    } on FormatException {
+      throw const ForumError('网站暂未返回有效的帖子列表，请重试');
+    }
+    if (!Session.validFeed(data)) throw const ForumError('网站暂未返回有效的帖子列表，请重试');
     final users = {for (final u in data['users'] as List? ?? []) u['id']: u};
     final topicRows = data['topic_list']['topics'] as List;
     final firstCategory =
@@ -328,10 +354,10 @@ class Forum {
     }).toList();
   }
 
-  Future<Discussion> discussion(Topic topic, {Discussion? previous}) async {
+  Future<Discussion> discussion(Topic topic, {Discussion? previous, int? atPage, bool backwards = false, String? author}) async {
     if (discourse) {
-      if (previous != null && previous.remaining.isNotEmpty) {
-        final ids = previous.remaining.take(20).toList();
+      if (previous != null && (backwards ? previous.earlier : previous.remaining).isNotEmpty) {
+        final ids = backwards ? previous.earlier.reversed.take(20).toList() : previous.remaining.take(20).toList();
         final uri = url('/t/${topic.id}/posts.json').replace(
             queryParameters: {'post_ids[]': ids.map((i) => '$i').toList()});
         final data = decodeResponse(
@@ -348,30 +374,34 @@ class Forum {
             supplements: previous.supplements,
             category: previous.category,
             original: previous.original,
-            remaining: previous.remaining.skip(ids.length).toList());
+            replyStream: previous.replyStream,
+            earlier: backwards ? previous.earlier.take(previous.earlier.length - ids.length).toList() : previous.earlier,
+            remaining: backwards ? previous.remaining : previous.remaining.skip(ids.length).toList());
       }
-      final response = await get('/t/${topic.id}.json');
+      final path = '/t/${topic.id}.json';
+      final response = await get(author == null ? path
+          : '$path?username_filters=${Uri.encodeQueryComponent(author)}');
       if (response.status == 404) throw const ForumError('帖子不存在、已删除，或当前账号无权访问');
       final data = decodeResponse(response);
       final posts = discoursePosts(data['post_stream']['posts'] as List);
       final first = posts.where((p) => p.number == 1).firstOrNull;
-      if (first == null) throw const ForumError('未取得主题正文，请刷新重试');
+      if (first == null && author == null) throw const ForumError('未取得主题正文，请刷新重试');
       final loaded = posts.map((p) => p.id).toSet();
-      final remaining = (data['post_stream']['stream'] as List? ?? [])
-          .cast<int>()
-          .where((id) => !loaded.contains(id))
-          .toList();
-      return Discussion(first.html, posts.where((p) => p.number != 1).toList(),
+      final stream = (data['post_stream']['stream'] as List? ?? [])
+          .cast<int>().where((id) => id != first?.id).toList();
+      final remaining = stream.where((id) => !loaded.contains(id)).toList();
+      return Discussion(first?.html ?? '', posts.where((p) => p.number != 1).toList(),
           category: await categoryName(data['category_id']),
           title: data['title'] as String? ?? topic.title,
           original: first,
+          replyStream: stream,
           remaining: remaining);
     }
-    final page = previous == null ? 1 : previous.page + 1;
-    final response = await get('/t/${topic.id}?p=$page');
+    final page = atPage ?? (previous == null ? 1 : backwards ? previous.firstPage - 1 : previous.page + 1);
+    final response = previous?.publicApi == true ? null : await get('/t/${topic.id}?p=$page');
     // Public API is a reading fallback only. It is never used to assume permission to reply.
     if (previous?.publicApi == true ||
-        (previous == null && [401, 403].contains(response.status))) {
+        (previous == null && [401, 403].contains(response?.status))) {
       final metadata = previous == null
           ? (decodeResponse(await get('/api/topics/show.json?id=${topic.id}'))
                   as List)
@@ -392,9 +422,10 @@ class Forum {
               e.value['member']['username'] as String,
               e.value['content_rendered'] as String? ?? '',
               avatar: avatarUrl(e.value['member']['avatar_normal']),
+              sourcePage: page,
               createdAt: parseTime(e.value['created'])))
           .toList();
-      return Discussion(detail, [...?previous?.posts, ...posts],
+      return Discussion(detail, backwards ? [...posts, ...?previous?.posts] : [...?previous?.posts, ...posts],
           supplements: previous?.supplements ??
               [
                 for (final s in metadata['supplements'] as List? ?? [])
@@ -416,14 +447,15 @@ class Forum {
                       ? avatarUrl(metadata['member']['avatar_normal'])
                       : topic.avatar,
                   createdAt: parseTime(metadata['created']) ?? topic.createdAt),
-          page: page,
-          pages: (topic.replies / 20).ceil().clamp(1, 100000),
+          firstPage: backwards ? page : previous?.firstPage ?? page,
+          page: backwards ? previous!.page : page,
+          pages: previous?.pages ?? ((metadata['replies'] as int? ?? topic.replies) / 20).ceil().clamp(1, 100000),
           publicApi: true);
     }
-    checkResponse(response);
+    checkResponse(response!);
     final doc = html.parse(response.body);
     if (doc.querySelector('h1') == null)
-      throw const ForumError('主题需要登录或验证', needsLogin: true);
+      throw v2PageError(doc);
     final body = doc
         .querySelectorAll('.topic_content')
         .where((e) {
@@ -503,8 +535,9 @@ class Forum {
           .map((e) => int.tryParse(e.text.trim()) ?? 1)
     ]..sort();
     final existing = previous?.posts.map((p) => p.id).toSet() ?? <int>{};
-    return Discussion(body.isEmpty ? topic.preview : body,
-        [...?previous?.posts, ...posts.where((p) => !existing.contains(p.id))],
+    final fresh = posts.where((p) => !existing.contains(p.id));
+    return Discussion(body.isEmpty ? previous?.body ?? topic.preview : body,
+        backwards ? [...fresh, ...?previous?.posts] : [...?previous?.posts, ...fresh],
         supplements: [
           for (final e in doc.querySelectorAll('.subtle'))
             if (e.querySelector('.topic_content') != null)
@@ -524,6 +557,10 @@ class Forum {
                     .trim() ??
                 topic.author,
             body,
+            liked: v2Thanked(doc.querySelector('#topic_thank')),
+            bookmarked: doc.querySelector('a[href^="/unfavorite/topic/${topic.id}?"]') != null ||
+                doc.querySelector('a[href="/unfavorite/topic/${topic.id}"]') != null,
+            votes: v2Votes(doc.documentElement!, topic.id),
             likes: v2Thanks(doc.documentElement!, original: true),
             avatar: avatarUrl(
                 doc.querySelector('.header img.avatar')?.attributes['src']),
@@ -533,8 +570,60 @@ class Forum {
                 .last
                 .split(' · ')
                 .first),
-        page: page,
+        firstPage: backwards ? page : previous?.firstPage ?? page,
+        page: backwards ? previous!.page : page,
         pages: pages.last);
+  }
+
+  Future<Discussion> lastWindow(Topic topic, Discussion initial) async {
+    if (!initial.hasMore) return initial;
+    if (!discourse) return around(topic, initial, ReadingPosition(page: initial.pages));
+    return around(topic, initial, ReadingPosition(postId: initial.remaining.last), tail: true);
+  }
+
+  Future<Discussion> around(Topic topic, Discussion initial, ReadingPosition target, {bool tail = false}) async {
+    if (!discourse) {
+      final size = initial.publicApi ? 20 : 100;
+      final derived = target.number > 0 ? (target.number - 1) ~/ size + 1 : 1;
+      final page = (target.page > 0 ? target.page : derived).clamp(1, initial.pages);
+      if (initial.firstPage <= page && page <= initial.page) return initial;
+      // Start a fresh page window. Keep the original body and the API fallback mode.
+      final seed = Discussion(initial.body, const [], original: initial.original, title: initial.title,
+          category: initial.category, supplements: initial.supplements, firstPage: page,
+          page: page, pages: initial.pages, publicApi: initial.publicApi);
+      return discussion(topic, previous: seed, atPage: page);
+    }
+    final known = initial.replyStream.isNotEmpty ? initial.replyStream
+        : [...initial.earlier, ...initial.posts.map((p) => p.id), ...initial.remaining];
+    var anchor = known.indexOf(target.postId);
+    List<Post> fetched = [];
+    if (anchor < 0 && target.number > 1) {
+      final r = await get('/t/topic/${topic.id}/${target.number}.json');
+      if (r.status != 404) {
+        final d = decodeResponse(r);
+        fetched = discoursePosts(d['post_stream']['posts'] as List).where((p) => p.number > 1).toList();
+      }
+      if (fetched.isNotEmpty) {
+        final closest = fetched.reduce((a,b) => (a.number-target.number).abs() <= (b.number-target.number).abs() ? a : b);
+        anchor = known.indexOf(closest.id);
+      }
+    }
+    if (known.isEmpty) return initial;
+    if (anchor < 0) anchor = (target.number - 2).clamp(0, known.length - 1);
+    final start = (tail ? known.length - 20 : anchor - 4).clamp(0, known.length - 1);
+    final end = (start + 20).clamp(0, known.length);
+    final window = known.sublist(start, end);
+    final found = {for (final p in [...initial.posts, ...fetched]) p.id: p};
+    final missing = window.where((id) => !found.containsKey(id)).toList();
+    if (missing.isNotEmpty) {
+      final uri = url('/t/${topic.id}/posts.json').replace(queryParameters: {'post_ids[]': missing.map((id) => '$id').toList()});
+      final d = decodeResponse(await transport(uri, headers: {'Accept':'application/json'}));
+      for (final post in discoursePosts(d['post_stream']['posts'] as List)) { found[post.id] = post; }
+    }
+    return Discussion(initial.body, [for (final id in window) if (found.containsKey(id)) found[id]!],
+        original: initial.original, category: initial.category, title: initial.title,
+        replyStream: known,
+        earlier: known.sublist(0, start), remaining: known.sublist(end));
   }
 
   List<Post> discoursePosts(List rows) => rows.map((p) {
@@ -545,6 +634,7 @@ class Forum {
             p['username'] as String? ?? '', p['cooked'] as String? ?? '',
             parentNumber: p['reply_to_post_number'] as int?,
             liked: like?['acted'] == true,
+            bookmarked: p['bookmarked'] == true || p['bookmark_id'] is int,
             updatedAt: parseTime(p['updated_at']),
             version: p['version'] as int? ?? 1,
             editReason: p['edit_reason'] as String? ?? '',
@@ -562,14 +652,19 @@ class Forum {
   Future<ReplyTicket> prepareReply(int topicId) async {
     if (discourse) {
       final current = await get('/session/current.json');
-      if (current.status != 200 ||
-          !current.body.contains('current_user') ||
-          decodeResponse(current)['current_user'] == null)
+      if (current.status == 404 && current.body.contains('not_found')) {
+        throw const ForumError('请先登录 LINUX DO 后回复', needsLogin:true);
+      }
+      final session = decodeResponse(current);
+      if (session is! Map || !session.containsKey('current_user')) {
+        throw const ForumError('账号接口暂未返回有效数据');
+      }
+      if (session['current_user'] == null)
         throw const ForumError('请先登录 LINUX DO 后回复', needsLogin: true);
       final csrf =
           decodeResponse(await get('/session/csrf.json'))['csrf'] as String?;
       if (csrf == null || csrf.isEmpty)
-        throw const ForumError('无法取得回帖凭据，请重新登录', needsLogin: true);
+        throw const ForumError('无法取得回帖凭据，请重试');
       return ReplyTicket(csrf);
     }
     final response = await get('/t/$topicId');
@@ -577,7 +672,7 @@ class Forum {
     final doc = html.parse(response.body);
     final once = doc.querySelector('input[name="once"]')?.attributes['value'];
     if (once == null || doc.querySelector('textarea[name="content"]') == null)
-      throw const ForumError('请先登录，或该主题暂不允许回复', needsLogin: true);
+      throw v2PageError(doc, '该主题暂不允许回复或回复表单不可用');
     return ReplyTicket(once);
   }
 
@@ -595,7 +690,10 @@ class Forum {
             'content': content,
             if (replyTo != null) 'reply_parent_id': '$replyTo'
           };
-    final response = await transport(
+    const unconfirmed = ForumError('发送结果未确认，请先刷新帖子核对，避免重复发送',uncertain:true);
+    final ForumResponse response;
+    try {
+      response = await transport(
         url(discourse ? '/posts.json' : '/t/$topicId'),
         method: 'POST',
         headers: {
@@ -609,18 +707,23 @@ class Forum {
             .map((e) =>
                 '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}')
             .join('&'));
+    } on Exception {
+      throw unconfirmed;
+    }
+    if ([401,403,429].contains(response.status) || Session.requiresVerification(response) || Session.loginRedirect(response)) checkResponse(response);
     if (discourse) {
-      if (response.status >= 200 && response.status < 300) {
-        final data = decodeResponse(response);
-        if (data['id'] is int && data['topic_id'] == topicId) return;
-      }
       try {
-        final error = jsonDecode(response.body);
-        throw ForumError(
-            (error['errors'] as List?)?.join('\n') ?? '回复未确认，请刷新帖子核对后再操作');
+        final data = jsonDecode(response.body);
+        if (data is Map) {
+          if (response.status >= 200 && response.status < 300 &&
+              data['id'] is int && data['topic_id'] == topicId) return;
+          final errors = data['errors'];
+          if (errors is List && errors.isNotEmpty) throw ForumError(errors.join('\n'));
+        }
       } on FormatException {
-        throw const ForumError('回复未确认，请刷新帖子核对后再操作');
+        throw unconfirmed;
       }
+      throw unconfirmed;
     }
     final redirect = url(response.location);
     if ([302, 303].contains(response.status) &&
@@ -629,10 +732,16 @@ class Forum {
     final message =
         html.parse(response.body).querySelector('.problem')?.text.trim();
     if (message != null && message.isNotEmpty) throw ForumError(message);
-    if ([401, 403].contains(response.status))
-      throw const ForumError('登录失效或验证未通过，请重新登录', needsLogin: true);
-    throw const ForumError('发送结果未确认，请先刷新帖子核对，避免重复发送');
+    throw unconfirmed;
   }
+}
+
+ForumError v2PageError(dom.Document doc,[String fallback='网站返回的数据格式异常，请重试']) {
+  if (doc.querySelector('a[href^="/signin"], form[action^="/signin"]')!=null) {
+    return const ForumError('请先登录',needsLogin:true);
+  }
+  final message=doc.querySelector('.problem')?.text.trim();
+  return ForumError(message!=null && message.isNotEmpty ? message : fallback);
 }
 
 const forums = [

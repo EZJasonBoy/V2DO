@@ -4,11 +4,13 @@ import 'package:html/parser.dart' as html;
 import 'account.dart';
 import 'forum.dart';
 import 'session.dart';
+import 'reading_position.dart';
 
 class ForumNotice {
   final String id, title, detail, author, avatar, timeLabel;
   final int? topicId;
   final int postNumber;
+  final int postId, sourcePage;
   final bool unread;
   final DateTime? createdAt;
   const ForumNotice(
@@ -20,6 +22,8 @@ class ForumNotice {
       this.timeLabel = '',
       this.topicId,
       this.postNumber = 0,
+      this.postId = 0,
+      this.sourcePage = 0,
       this.unread = false,
       this.createdAt});
 }
@@ -27,7 +31,8 @@ class ForumNotice {
 class NoticePage {
   final List<ForumNotice> items;
   final bool hasMore;
-  const NoticePage(this.items, this.hasMore);
+  final String? nextPath;
+  const NoticePage(this.items, this.hasMore, {this.nextPath});
 }
 
 class NoticeService {
@@ -40,8 +45,7 @@ class NoticeService {
       final user = decodeResponse(r)['current_user'];
       if (user == null) return 0;
       // The ordinary total and high-priority total are separate in Discourse.
-      return (user['unread_notifications'] as int? ?? 0) +
-          (user['unread_high_priority_notifications'] as int? ?? 0);
+      return AccountService.discourseUnreadCount(user as Map);
     }
     final r = await forum.get('/');
     checkResponse(r);
@@ -62,31 +66,16 @@ class NoticeService {
 
   static int v2Count(String body) => v2CountOrNull(body) ?? 0;
 
-  static int? v2CountOrNull(String body) {
-    final doc = html.parse(body);
-    for (final link in doc.querySelectorAll('a[href]')) {
-      final uri = Uri.tryParse(link.attributes['href'] ?? '');
-      if (uri == null || uri.path != '/notifications') continue;
-      final label = [
-        link.text,
-        link.attributes['title'],
-        link.attributes['aria-label'],
-        link.attributes['data-count']
-      ].whereType<String>().join(' ');
-      final match = RegExp(r'\d[\d,]*').firstMatch(label);
-      if (match != null)
-        return int.tryParse(match.group(0)!.replaceAll(',', ''));
-    }
-    final title = doc.querySelector('title')?.text ?? '';
-    final titleCount = RegExp(r'^\s*\((\d+)\)').firstMatch(title);
-    return titleCount == null ? null : int.tryParse(titleCount.group(1)!);
-  }
+  static int? v2CountOrNull(String body) => AccountService.v2Unread(html.parse(body));
 
-  Future<NoticePage> list({int page = 0, int initialUnread = 0}) async {
+  Future<NoticePage> list({int page = 0, int initialUnread = 0, String? nextPath}) async {
     if (forum.discourse) {
-      final d = decodeResponse(
-          await forum.get('/notifications.json?offset=${page * 30}&limit=30'));
-      final rows = (d['notifications'] as List? ?? []).map((n) {
+      final path = nextPath ?? '/notifications.json?limit=30';
+      final d = decodeResponse(await forum.get(path));
+      if (d is! Map || d['notifications'] is! List) {
+        throw const ForumError('暂时无法读取消息列表');
+      }
+      final rows = (d['notifications'] as List).map((n) {
         final data = n['data'] as Map? ?? {};
         const labels = {
           1: '提到了你',
@@ -121,9 +110,19 @@ class NoticeService {
             unread: n['read'] == false,
             createdAt: parseTime(n['created_at']));
       }).toList();
-      final total = d['total_rows_notifications'] as int?;
-      return NoticePage(
-          rows, total != null ? (page + 1) * 30 < total : rows.length == 30);
+      final more = d['load_more_notifications'];
+      String? next;
+      if (more is String && more.isNotEmpty) {
+        final uri = Uri.tryParse(more);
+        if (uri != null &&
+            (!uri.hasScheme || uri.scheme == 'https') &&
+            (!uri.hasAuthority || uri.host == forum.host) &&
+            const {'/notifications', '/notifications.json'}.contains(uri.path) &&
+            uri.hasQuery) {
+          next = '/notifications.json?${uri.query}';
+        }
+      }
+      return NoticePage(rows, next != null && next != path, nextPath: next);
     }
     final r = await forum.get('/notifications?p=${page + 1}');
     checkResponse(r);
@@ -164,15 +163,14 @@ class NoticeService {
           .querySelectorAll('a[href^="/member/"]')
           .where((a) => a.text.trim().isNotEmpty)
           .firstOrNull;
+      final anchor = ReadingPosition.fromV2Link(uri);
       rows.add(ForumNotice(
           id: cell.id.isEmpty ? '${page}_${rows.length}' : cell.id,
           title: link.text.trim(),
           topicId: int.parse(id.group(1)!),
-          postNumber: int.tryParse(RegExp(r'(?:reply|r_)(\d+)')
-                      .firstMatch(uri.fragment)
-                      ?.group(1) ??
-                  '') ??
-              0,
+          postNumber: anchor?.number ?? 0,
+          postId: anchor?.postId ?? 0,
+          sourcePage: anchor?.page ?? 0,
           author: author?.text.trim() ?? '',
           avatar: forum
               .avatarUrl(cell.querySelector('img.avatar')?.attributes['src']),
@@ -206,9 +204,46 @@ class NoticeService {
 }
 
 class UnreadMessages {
+  static bool _deferAccountPoll(Forum forum) =>
+      forum.discourse && forum.transport == Session.request &&
+      !Session.canRefreshInBackground(forum.url('/session/current.json'));
   static final counts = [ValueNotifier<int?>(null), ValueNotifier<int?>(null)];
   static final _generation = [0, 0];
+  static Future<void> refreshWithAccount(Forum forum,
+      {bool afterLogin = false, String? expectedUser, bool automatic = false}) async {
+    if (automatic && !afterLogin && _deferAccountPoll(forum)) return;
+    if (!forum.discourse) {
+      await Accounts.refresh(forum, afterLogin: afterLogin);
+      // A failed homepage request cannot supply a badge. Do not issue an
+      // identical second homepage request immediately on the failing route.
+      if (Accounts.states[0].value.error != null && automatic) return;
+      final account = Accounts.states[0].value.account;
+      if (account?.unreadCount != null && Accounts.states[0].value.verified) {
+        counts[0].value = account!.unreadCount;
+        return;
+      }
+      await refresh(forum);
+      return;
+    }
+    final i = Accounts.index(forum);
+    final token = ++_generation[i];
+    await Accounts.refresh(forum, afterLogin: afterLogin, expectedUser: expectedUser);
+    final state = Accounts.states[i].value;
+    if (token == _generation[i] && state.verified) {
+      counts[i].value = state.account?.unreadCount ?? 0;
+    }
+  }
+
   static Future<void> refresh(Forum forum) async {
+    if (_deferAccountPoll(forum)) return;
+    if (forum.discourse) {
+      final state = Accounts.states[1].value;
+      if (state.loading) return;
+      if (!state.verified) {
+        await refreshWithAccount(forum);
+        return;
+      }
+    }
     final i = Accounts.index(forum),
         token = ++_generation[Accounts.index(forum)];
     final state = Accounts.states[i].value;

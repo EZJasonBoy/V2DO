@@ -1,7 +1,15 @@
 import 'ui_text.dart';
+import 'editor_tools.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:html/parser.dart' as html_parser;
 import 'imgur_session.dart';
 import 'dart:async';
+import 'package:flutter/rendering.dart' show RenderAbstractViewport, RenderBox;
+import 'reading_position.dart';
+import 'reader_store.dart';
+import 'floor_picker.dart';
+import 'image_store.dart';
+import 'dart:io' show Directory;
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_widget_from_html_core/flutter_widget_from_html_core.dart';
@@ -22,6 +30,7 @@ import 'social_bar.dart';
 import 'profile_page.dart';
 import 'new_topic.dart';
 import 'session.dart';
+import 'linux_login.dart';
 import 'relations_page.dart';
 import 'relations.dart';
 import 'recent.dart';
@@ -152,9 +161,11 @@ List<({int from, int to, int lane, Color color})> threadLines(
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await AppPreferences.instance.load();
-  await RecentStore.instance.load();
-  await Accounts.load();
+  Session.monitorNetwork();
+  await Future.wait([AppPreferences.instance.load(), RecentStore.instance.load(),
+    Accounts.load(), ReaderStore.instance.init()]);
+  final dir = ReaderStore.instance.directory;
+  if (dir != null) unawaited(ImageStore.instance.init(Directory('${dir.path}/media')));
   runApp(const ForumApp());
 }
 
@@ -184,13 +195,8 @@ class ForumApp extends StatelessWidget {
                 : content;
           },
           debugShowCheckedModeBanner: false,
-          theme: ThemeData(
-              useMaterial3: true,
-              colorSchemeSeed: Color(AppPreferences.instance.accent)),
-          darkTheme: ThemeData(
-              useMaterial3: true,
-              brightness: Brightness.dark,
-              colorSchemeSeed: Color(AppPreferences.instance.accent)),
+          theme: AppPreferences.instance.themeFor(Brightness.light),
+          darkTheme: AppPreferences.instance.themeFor(Brightness.dark),
           home: const HomePage()));
 }
 
@@ -206,24 +212,36 @@ class AppTextScaler extends TextScaler {
   double get textScaleFactor => system.scale(1) * factor;
 }
 
-Future<void> authenticate(BuildContext context, Forum forum) async {
-  await Navigator.push(
+Future<bool> authenticate(BuildContext context, Forum forum) async {
+  if (forum.discourse) {
+    if (Session.linuxLoginOpen) return false;
+    Session.linuxLoginOpen = true;
+    Session.cancelRecovery();
+    try {
+      return await Navigator.push<bool>(context,
+          MaterialPageRoute(builder: (_) => LinuxLoginPage(forum))) == true;
+    } finally {
+      Session.linuxLoginOpen = false;
+    }
+  }
+  final completed = await Navigator.push<bool>(
       context,
-      MaterialPageRoute<void>(
+      MaterialPageRoute<bool>(
           builder: (_) => Scaffold(
               appBar: AppBar(title: UiText('${forum.name} · 登录与验证'), actions: [
                 TextButton(
-                    onPressed: () => Navigator.pop(context),
+                    onPressed: () => Navigator.pop(context,true),
                     child: const UiText('完成'))
               ]),
               body: SafeArea(
                   child: SiteView(
-                      forum.url(forum.discourse ? '/login' : '/signin'))))));
-  await Accounts.refresh(forum);
-  await UnreadMessages.refresh(forum);
+                      forum.url('/signin'))))));
+  if (completed!=true) return false;
+  await UnreadMessages.refreshWithAccount(forum, afterLogin: true);
   if (!forum.discourse &&
       context.mounted &&
       Accounts.states[0].value.account != null) await showCheckIn(context);
+  return true;
 }
 
 Future<void> showCheckIn(BuildContext context) async {
@@ -238,6 +256,39 @@ Future<void> showCheckIn(BuildContext context) async {
         content: UiText(message), duration: const Duration(seconds: 6)));
 }
 
+class ForumAccountButton extends StatelessWidget {
+  final AccountState state;
+  final bool linux;
+  final VoidCallback onPressed;
+  const ForumAccountButton({super.key, required this.state,
+      required this.linux, required this.onPressed});
+
+  @override
+  Widget build(BuildContext context) {
+    final refreshing = linux && state.loading;
+    final account = state.account;
+    return TextButton.icon(
+      onPressed: onPressed,
+      icon: SizedBox.square(
+        dimension: 28,
+        child: Stack(alignment: Alignment.center, children: [
+          if (account != null)
+            UserAvatar(account.avatar, account.username, size: 24)
+          else if (!refreshing)
+            const Icon(Icons.account_circle_outlined, size: 22),
+          if (refreshing)
+            Positioned.fill(child: CircularProgressIndicator(
+                strokeWidth: 2, semanticsLabel: uiTr(context, '正在刷新账号'))),
+        ]),
+      ),
+      label: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 75),
+          child: UiText(refreshing && account == null ? '刷新中…' : state.label,
+              maxLines: 1, overflow: TextOverflow.ellipsis)),
+    );
+  }
+}
+
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
   @override
@@ -247,22 +298,39 @@ class HomePage extends StatefulWidget {
 class _HomeState extends State<HomePage> with WidgetsBindingObserver {
   Timer? messageTimer;
   bool accountBusy = false;
-  DateTime lastAccountCheck = DateTime.now();
+  late final opened = <int>{selected};
+  final lastPoll = <int,DateTime>{};
+  void retryAccount() {
+    final failed=Accounts.states[selected].value.failedNetwork;
+    if (failed==null || failed==Session.networkEpoch.value || !Session.online ||
+        WidgetsBinding.instance.lifecycleState!=AppLifecycleState.resumed) return;
+    lastPoll.remove(selected);
+    poll();
+  }
+  void poll({bool first = false}) {
+    final i = selected;
+    final forum = forums[i];
+    if (accountBusy || (forum.discourse && Session.linuxLoginOpen)) return;
+    final last = lastPoll[i];
+    if (!first && last != null && DateTime.now().difference(last).inSeconds < 90) return;
+    lastPoll[i] = DateTime.now();
+    if (first && i == 0) showCheckIn(context);
+    UnreadMessages.refreshWithAccount(forum, automatic: true);
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed &&
-        DateTime.now().difference(lastAccountCheck).inSeconds >= 30 &&
-        !accountBusy) {
-      lastAccountCheck = DateTime.now();
-      for (final forum in forums) {
-        Accounts.refresh(forum).then((_) => UnreadMessages.refresh(forum));
-      }
+    if (state == AppLifecycleState.resumed) {
+      keys[selected].currentState?.retryAfterNetworkChange();
+      retryAccount();
+      poll();
     }
   }
 
   @override
   void dispose() {
     messageTimer?.cancel();
+    Session.networkEpoch.removeListener(retryAccount);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -271,19 +339,14 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    Session.networkEpoch.addListener(retryAccount);
     messageTimer = Timer.periodic(const Duration(seconds: 90), (_) {
-      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
-        for (final forum in forums) {
-          UnreadMessages.refresh(forum);
-        }
-      }
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) poll();
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) showCheckIn(context);
-      if (mounted) AppUpdates.check(context, automatic: true);
-      for (final forum in forums) {
-        Accounts.refresh(forum).then((_) => UnreadMessages.refresh(forum));
-      }
+      if (!mounted) return;
+      poll(first: true);
+      AppUpdates.check(context, automatic: true);
     });
   }
 
@@ -291,13 +354,18 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver {
   final keys = [GlobalKey<_FeedState>(), GlobalKey<_FeedState>()];
   final scaffold = GlobalKey<ScaffoldState>();
   double drawerDrag = 0;
+  Future<void> signIn(int i) async {
+    final forum = forums[i];
+    final original = readerScope(forum);
+    if (!await authenticate(context,forum)) return;
+    if (mounted && original == readerScope(forum)) keys[i].currentState?.reload();
+  }
   Future<void> accountMenu(int i) async {
     if (accountBusy) return;
     final forum = forums[i];
     final state = Accounts.states[i].value;
     if (state.needsLogin || (state.account == null && state.verified)) {
-      await authenticate(context, forum);
-      keys[i].currentState?.reload();
+      await signIn(i);
       return;
     }
     if (!mounted) return;
@@ -346,7 +414,8 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver {
                     leading: const Icon(Icons.logout),
                     title: UiText('退出 ${forum.name}'),
                     onTap: () => Navigator.pop(c, 'logout')),
-              ] else
+              ],
+              if (state.account == null || (forum.discourse && !state.verified && !state.loading))
                 ListTile(
                     leading: const Icon(Icons.login),
                     title: const UiText('登录 / 验证'),
@@ -373,16 +442,15 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver {
       return;
     }
     if (action == 'refresh') {
-      await Accounts.refresh(forum);
+      await UnreadMessages.refreshWithAccount(forum);
       if (mounted && Accounts.states[i].value.error != null) {
         ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(Accounts.states[i].value.error!)));
+            SnackBar(content: UiText(Accounts.states[i].value.error!)));
       }
       return;
     }
     if (action == 'login') {
-      await authenticate(context, forum);
-      keys[i].currentState?.reload();
+      await signIn(i);
       return;
     }
     setState(() => accountBusy = true);
@@ -391,14 +459,11 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver {
           .showSnackBar(const SnackBar(content: UiText('正在退出账号…')));
       await Accounts.logout(forum);
       await UnreadMessages.refresh(forum);
-      _ComposerState.drafts
-          .removeWhere((key, _) => key.startsWith('${forum.host}/'));
-      keys[i].currentState?.reload();
+      ReaderStore.instance.invalidate('${forum.host}/');
       if (!mounted) return;
       ScaffoldMessenger.of(context).hideCurrentSnackBar();
       if (action == 'switch') {
-        await authenticate(context, forum);
-        keys[i].currentState?.reload();
+        await signIn(i);
       } else {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: UiText('已退出 ${forum.name}')));
@@ -425,6 +490,11 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver {
                     await authenticate(context, forums[selected]);
                   },
                   back: () => scaffold.currentState?.closeDrawer(),
+                  drafts: () {
+                    final forum = forums[selected];
+                    scaffold.currentState?.closeDrawer();
+                    openDrafts(context,forum);
+                  },
                   open: (topic, sequence) {
                     final forum = forums[selected];
                     scaffold.currentState?.closeDrawer();
@@ -457,27 +527,16 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver {
                             const Icon(Icons.notifications_outlined, size: 22)),
                     onPressed: () async {
                       final forum = forums[selected];
-                      if (Accounts.states[selected].value.account == null)
-                        await authenticate(context, forum);
-                      if (!context.mounted) return;
                       await Navigator.push(
                           context,
                           MaterialPageRoute<void>(
                               builder: (_) => NotificationsPage(forum)));
-                      await UnreadMessages.refresh(forum);
                     })),
             ValueListenableBuilder<AccountState>(
                 valueListenable: Accounts.states[selected],
-                builder: (context, state, _) => TextButton.icon(
-                    icon: state.account != null
-                        ? UserAvatar(
-                            state.account!.avatar, state.account!.username,
-                            size: 24)
-                        : const Icon(Icons.account_circle_outlined, size: 22),
-                    label: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 75),
-                        child: UiText(state.label,
-                            maxLines: 1, overflow: TextOverflow.ellipsis)),
+                builder: (context, state, _) => ForumAccountButton(
+                    state: state,
+                    linux: forums[selected].discourse,
                     onPressed: () => accountMenu(selected))),
             IconButton(
                 tooltip: uiTr(context, '应用设置'),
@@ -499,7 +558,9 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver {
                 }
               },
               child: IndexedStack(index: selected, children: [
-                for (var i = 0; i < 2; i++) Feed(forums[i], key: keys[i])
+                for (var i = 0; i < 2; i++)
+                  if (opened.contains(i)) Feed(forums[i], key: keys[i], active:i==selected)
+                  else const SizedBox.shrink()
               ]))),
       floatingActionButton: Column(mainAxisSize: MainAxisSize.min, children: [
         FloatingActionButton.small(
@@ -534,7 +595,13 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver {
       bottomNavigationBar: NavigationBar(
           height: 58,
           selectedIndex: selected,
-          onDestinationSelected: (i) => setState(() => selected = i),
+          onDestinationSelected: (i) {
+            if (i == selected) return;
+            final first = opened.add(i);
+            setState(() => selected = i);
+            if(!first) retryAccount();
+            poll(first: first);
+          },
           destinations: [
             for (final forum in forums)
               NavigationDestination(
@@ -560,6 +627,7 @@ class _ForumSearchPageState extends State<ForumSearchPage> {
   final scroll = ScrollController();
   List<Topic> results = [];
   String activeQuery = '', error = '';
+  String? searchAction;
   int page = 0, generation = 0;
   bool loading = false, more = false, searched = false;
   int sovOffset = 0;
@@ -622,6 +690,7 @@ class _ForumSearchPageState extends State<ForumSearchPage> {
     }
     final token = next ? generation : ++generation;
     final targetPage = next ? page + 1 : 1;
+    searchAction = null;
     setState(() {
       loading = true;
       error = '';
@@ -668,6 +737,7 @@ class _ForumSearchPageState extends State<ForumSearchPage> {
       if (mounted && token == generation)
         setState(() {
           error = e.toString();
+          searchAction = ForumError.actionFor(e);
           loading = false;
           more = false;
         });
@@ -705,7 +775,13 @@ class _ForumSearchPageState extends State<ForumSearchPage> {
                         icon: const Icon(Icons.arrow_forward)),
                     border: const OutlineInputBorder()))),
         if (error.isNotEmpty)
-          Padding(padding: const EdgeInsets.all(12), child: UiText(error)),
+          Padding(padding: const EdgeInsets.all(12), child: Wrap(children:[
+            UiText(error),
+            if (widget.forum.discourse && searchAction != null)
+              TextButton(onPressed: () async {
+                if (await authenticate(context,widget.forum) && mounted) search();
+              },child: UiText(searchAction!)),
+          ])),
         if (!widget.forum.discourse)
           Expanded(
               child: FutureBuilder<List<ForumSection>>(
@@ -853,7 +929,10 @@ class _FeedTab extends StatelessWidget {
   final VoidCallback onPressed;
   const _FeedTab(this.label, {required this.selected, required this.onPressed});
   @override
-  Widget build(BuildContext context) => Center(
+  Widget build(BuildContext context) {
+    final plain = AppPreferences.instance.isPlain;
+    final scheme = Theme.of(context).colorScheme;
+    return Center(
       child: SizedBox(
           height: 32,
           child: TextButton(
@@ -861,30 +940,57 @@ class _FeedTab extends StatelessWidget {
                   minimumSize: const Size(0, 32),
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   visualDensity: VisualDensity.compact,
-                  backgroundColor: selected
-                      ? Theme.of(context).colorScheme.secondaryContainer
+                  backgroundColor: selected && !plain
+                      ? scheme.secondaryContainer
                       : null,
                   padding: const EdgeInsets.symmetric(horizontal: 9)),
               onPressed: onPressed,
-              child: UiText(label))));
+              child: !plain ? UiText(label) : Stack(
+                  alignment: Alignment.bottomCenter,
+                  children: [
+                    Padding(padding: const EdgeInsets.symmetric(vertical: 3),
+                        child: UiText(label, style: TextStyle(
+                            color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
+                            fontWeight: selected ? FontWeight.w700 : FontWeight.w400))),
+                    if (selected) Container(width: 16, height: 2,
+                        decoration: BoxDecoration(color: scheme.onSurface,
+                            borderRadius: BorderRadius.circular(1))),
+                  ]))));
+  }
 }
 
 class Feed extends StatefulWidget {
   final Forum forum;
   final ForumSection? initialSection;
-  const Feed(this.forum, {super.key, this.initialSection});
+  final bool active;
+  const Feed(this.forum, {super.key, this.initialSection, this.active=true});
   @override
   State<Feed> createState() => _FeedState();
 }
 
 class _FeedState extends State<Feed> with AutomaticKeepAliveClientMixin {
+  final reader = ReaderStore.instance;
+  late String scope = readerScope(widget.forum);
+  String get feedKey => '${scope}list/$linuxList/${section?.kind}/${section?.id}/${section?.slug}/$hot';
+  void updateRead() { if(mounted) setState(() {}); }
+  void accountChanged() {
+    final next = readerScope(widget.forum);
+    if (next == scope || !mounted) return;
+    widget.forum.clearCategoryCache();
+    scope = next;
+    if (widget.forum.discourse) section = null;
+    topics = [];
+    reload();
+  }
   @override
   bool get wantKeepAlive => true;
   late Future<List<ForumSection>> channels;
   void choose(ForumSection choice) {
     RecentStore.instance.choose(widget.forum, choice);
     setState(() {
-      section = choice.kind == 'all' ? null : choice;
+      section = choice.kind == 'all'
+          ? (widget.forum.discourse ? null : const ForumSection('all','全部','tab'))
+          : choice;
       hot = false;
     });
     if (scroll.hasClients) scroll.jumpTo(0);
@@ -904,6 +1010,9 @@ class _FeedState extends State<Feed> with AutomaticKeepAliveClientMixin {
 
   @override
   void dispose() {
+    Session.networkEpoch.removeListener(retryAfterNetworkChange);
+    reader.removeListener(updateRead);
+    Accounts.states[Accounts.index(widget.forum)].removeListener(accountChanged);
     Relations.changes.removeListener(reload);
     scroll.dispose();
     super.dispose();
@@ -918,41 +1027,120 @@ class _FeedState extends State<Feed> with AutomaticKeepAliveClientMixin {
         builder: (_) => FractionallySizedBox(
             heightFactor: .85, child: SectionPicker(widget.forum)));
     if (choice == null || !mounted) return;
-    RecentStore.instance.choose(widget.forum, choice);
-    setState(() {
-      section = choice.kind == 'all' ? null : choice;
-      hot = false;
-    });
-    await reload();
+    choose(choice);
   }
 
   List<Topic> topics = [];
+  Widget modeTab((String,String) item) => _FeedTab(item.$2,
+      selected:linuxList==item.$1,
+      onPressed:(){
+        setState(()=>linuxList=item.$1);
+        if(scroll.hasClients) scroll.jumpTo(0);
+        reload();
+      });
   String linuxList = 'latest';
   bool loading = true, more = false, hot = false, hasMore = true;
   int page = 0, generation = 0;
   String? error;
   bool errorNeedsLogin = false;
+  int? failedEpoch;
+  bool failedNextPage = false;
+  void retryAfterNetworkChange() {
+    if (!mounted || !widget.active || !Session.online || Session.linuxLoginOpen ||
+        failedEpoch == null || failedEpoch == Session.networkEpoch.value ||
+        loading || refreshing || more) return;
+    final state=WidgetsBinding.instance.lifecycleState;
+    if(state!=null && state!=AppLifecycleState.resumed) return;
+    failedEpoch=null;
+    if (failedNextPage) {
+      loadMore();
+    } else {
+      if(!widget.forum.discourse && widget.initialSection==null) {
+        channels=widget.forum.sections('tab');
+      }
+      reload(pull:topics.isNotEmpty);
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant Feed oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.active && widget.active) retryAfterNetworkChange();
+  }
+
   @override
   void initState() {
     super.initState();
+    Session.networkEpoch.addListener(retryAfterNetworkChange);
     channels = widget.forum.discourse
         ? Future.value([])
         : widget.forum.sections('tab');
     if (!widget.forum.discourse)
       section = widget.initialSection ?? const ForumSection('all', '全部', 'tab');
     scroll.addListener(nearEnd);
+    reader.addListener(updateRead);
+    Accounts.states[Accounts.index(widget.forum)].addListener(accountChanged);
     if (!widget.forum.discourse) Relations.changes.addListener(reload);
     reload();
   }
 
-  Future<void> reload() async {
+  bool refreshing = false;
+  bool verification = false;
+  String? accessNotice;
+  String get accessAction => verification ? '去验证' : '去登录';
+  Future<void> verifyAccess() async {
+    final previous = generation;
+    if (!await authenticate(context,widget.forum)) return;
+    // An account change already schedules a reload in accountChanged().
+    if(mounted && previous == generation) await reload(pull:topics.isNotEmpty);
+  }
+
+  Widget recoveryStatus() => ValueListenableBuilder<bool>(
+    valueListenable:Session.recoveringFeed,
+    builder:(context,active,_) {
+      final recovering = widget.forum.discourse && active && (refreshing || loading || more);
+      if (!recovering && accessNotice == null) return const SizedBox.shrink();
+      final scheme=Theme.of(context).colorScheme;
+      return Material(color:scheme.surfaceContainerLow,child:Padding(
+        padding:const EdgeInsets.symmetric(horizontal:12,vertical:4),
+        child:Row(children:[
+          if (recovering)
+            const SizedBox.square(dimension:14,child:CircularProgressIndicator(strokeWidth:1.6))
+          else Icon(Icons.info_outline,size:16,color:scheme.onSurfaceVariant),
+          const SizedBox(width:8),
+          Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+            UiText(recovering ? (topics.isEmpty?'正在恢复网站访问…':'正在恢复网站访问，暂时显示缓存…')
+                : accessNotice!,style:Theme.of(context).textTheme.bodySmall),
+            if(!recovering && topics.isNotEmpty)
+              UiText('当前显示缓存',style:Theme.of(context).textTheme.labelSmall),
+          ])),
+          if (!recovering) ...[
+            TextButton(onPressed:()=>reload(pull:true),child:const UiText('重试')),
+            if (errorNeedsLogin) TextButton(onPressed:verifyAccess,child:UiText(accessAction)),
+          ],
+        ])));
+    });
+
+  Future<void> reload({bool pull = false}) async {
     final token = ++generation;
-    setState(() {
-      loading = true;
-      more = false;
-      moreFailed = false;
-      error = null;
+    final epoch = Session.networkEpoch.value;
+    failedEpoch=null;
+    failedNextPage=false;
+    final key = feedKey;
+    if (!pull && widget.forum.transport == Session.request) {
+      topics = reader.feed(key);
       page = 0;
+      hasMore = false;
+    }
+    final keepList = topics.isNotEmpty && (pull || widget.forum.transport == Session.request);
+    setState(() {
+      refreshing = keepList;
+      loading = !keepList;
+      more = false;
+      error = null;
+      accessNotice = null;
+      verification = false;
+      errorNeedsLogin = false;
     });
     try {
       final rows = await widget.forum.latest(
@@ -962,27 +1150,55 @@ class _FeedState extends State<Feed> with AutomaticKeepAliveClientMixin {
       if (mounted && token == generation)
         setState(() {
           topics = rows;
+          if (epoch == Session.networkEpoch.value) {
+            Session.feedResults[widget.forum.host]=(status:'列表已加载',time:DateTime.now());
+          }
+          if (widget.forum.transport == Session.request) reader.putFeed(key,rows);
+          page = 0;
+          moreFailed = false;
           hasMore = rows.isNotEmpty &&
               (widget.forum.discourse ||
                   (section == null ? !hot : section!.kind != 'tab'));
         });
     } catch (e) {
-      if (mounted && token == generation)
-        setState(() {
-          error = e.toString();
-          errorNeedsLogin = e is ForumError && e.needsLogin;
-        });
+      if (mounted && token == generation) {
+        if(e is ForumError && e.retryOnNetworkChange) failedEpoch=epoch;
+        if(epoch==Session.networkEpoch.value) {
+          Session.feedResults[widget.forum.host]=(status:e is ForumError ? e.message : '列表加载失败', time:DateTime.now());
+        }
+        if (keepList && e is ForumError) {
+          setState((){
+            accessNotice=e.message;
+            errorNeedsLogin=e.needsLogin;
+            verification=e.verification;
+            moreFailed=true;
+          });
+        } else {
+          setState(() {
+            error = e.toString();
+            errorNeedsLogin = e is ForumError && e.needsLogin;
+            verification = e is ForumError && e.verification;
+          });
+        }
+      }
     } finally {
-      if (mounted && token == generation) setState(() => loading = false);
+      if (mounted && token == generation) setState(() {
+        refreshing = false;
+        loading = false;
+      });
+      if(mounted && token==generation) retryAfterNetworkChange();
     }
   }
 
   Future<void> loadMore() async {
-    if (more || loading || !hasMore) return;
+    if (more || loading || refreshing || !hasMore) return;
     final token = generation;
+    final epoch=Session.networkEpoch.value;
+    failedEpoch=null;
     setState(() {
       more = true;
       moreFailed = false;
+      accessNotice = null;
     });
     try {
       final rows = await widget.forum.latest(
@@ -1000,18 +1216,35 @@ class _FeedState extends State<Feed> with AutomaticKeepAliveClientMixin {
         });
     } catch (e) {
       if (mounted && token == generation) {
-        setState(() => moreFailed = true);
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: UiText(e.toString())));
+        if(e is ForumError && e.retryOnNetworkChange) {
+          failedEpoch=epoch;
+          failedNextPage=true;
+        }
+        if (e is ForumError && e.needsLogin) {
+          setState((){
+            moreFailed=true;
+            verification=e.verification;
+            accessNotice=e.message;
+            errorNeedsLogin=true;
+          });
+        } else {
+          setState(() => moreFailed = true);
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: UiText(e.toString())));
+        }
       }
     } finally {
-      if (mounted && token == generation) setState(() => more = false);
+      if (mounted && token == generation) {
+        setState(() => more = false);
+        retryAfterNetworkChange();
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    final pins = reader.pins(scope);
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       if (!widget.forum.discourse)
         SizedBox(
@@ -1039,20 +1272,19 @@ class _FeedState extends State<Feed> with AutomaticKeepAliveClientMixin {
                               const ForumSection('all', '全部', 'tab'),
                           available.where((s) => s.id == 'hot').firstOrNull ??
                               const ForumSection('hot', '最热', 'tab'),
-                          ...available
-                              .where((s) => s.id != 'all' && s.id != 'hot')
+                          ...pins,
+                          ...available.where((s) => s.id != 'all' && s.id != 'hot' && !pins.any(s.matches))
                         ];
                         return SingleChildScrollView(
                             scrollDirection: Axis.horizontal,
                             padding: const EdgeInsets.symmetric(horizontal: 4),
                             child: Row(children: [
-                              if (section != null && section!.kind != 'tab')
+                              if (section != null && section!.kind != 'tab' && !pins.any(section!.matches))
                                 _FeedTab(section!.name,
                                     selected: true, onPressed: pickSection),
                               for (final choice in choices)
                                 _FeedTab(choice.name,
-                                    selected: section?.kind == 'tab' &&
-                                        section?.id == choice.id,
+                                    selected: choice.matches(section),
                                     onPressed: () => choose(choice))
                             ]));
                       })),
@@ -1069,20 +1301,16 @@ class _FeedState extends State<Feed> with AutomaticKeepAliveClientMixin {
                   child: SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
                       child: Row(children: [
+                        for (final item in const [('latest','最新'),('hot','热门')])
+                          modeTab(item),
+                        for (final pin in pins)
+                          _FeedTab(pin.name, selected:pin.matches(section),
+                            onPressed:()=>choose(pin.matches(section)
+                                ? const ForumSection('', '全部', 'all') : pin)),
                         for (final item in const [
-                          ('latest', '最新'),
-                          ('hot', '热门'),
-                          ('new', '新话题'),
-                          ('unread', '追踪未读'),
-                          ('unseen', '新帖与未读'),
-                          ('top', '热门排行')
-                        ])
-                          _FeedTab(item.$2, selected: linuxList == item.$1,
-                              onPressed: () {
-                            setState(() => linuxList = item.$1);
-                            if (scroll.hasClients) scroll.jumpTo(0);
-                            reload();
-                          }),
+                          ('new', '新话题'), ('unread', '追踪未读'),
+                          ('unseen', '新帖与未读'), ('top', '热门排行')
+                        ]) modeTab(item),
                       ]))),
               ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 125),
@@ -1095,6 +1323,8 @@ class _FeedState extends State<Feed> with AutomaticKeepAliveClientMixin {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis))),
             ])),
+      if (refreshing) const LinearProgressIndicator(minHeight: 2),
+      if (widget.forum.discourse || accessNotice!=null) recoveryStatus(),
       Expanded(
           child: loading
               ? const Center(child: CircularProgressIndicator())
@@ -1102,15 +1332,12 @@ class _FeedState extends State<Feed> with AutomaticKeepAliveClientMixin {
                   ? Problem(
                       error!,
                       reload,
-                      () => authenticate(context, widget.forum)
-                          .then((_) => reload()),
+                      verifyAccess,
+                      loginLabel:accessAction,
                       needsLogin: errorNeedsLogin)
                   : RefreshIndicator(
                       onRefresh: () async {
-                        await Future.wait([
-                          reload(),
-                          UnreadMessages.refresh(widget.forum),
-                        ]);
+                        await reload(pull: true);
                       },
                       child: ListView.builder(
                           controller: scroll,
@@ -1121,7 +1348,9 @@ class _FeedState extends State<Feed> with AutomaticKeepAliveClientMixin {
                             if (i == topics.length)
                               return Padding(
                                   padding: const EdgeInsets.all(20),
-                                  child: hasMore
+                                  child: accessNotice!=null && !hasMore
+                                    ? const SizedBox.shrink()
+                                    : hasMore
                                       ? TextButton(
                                           onPressed: more ? null : loadMore,
                                           child: UiText(more
@@ -1136,13 +1365,16 @@ class _FeedState extends State<Feed> with AutomaticKeepAliveClientMixin {
                                           textAlign: TextAlign.center));
                             final topic = topics[i];
                             final forum = widget.forum;
+                            final count = reader.seen['$scope${topic.id}'];
+                            final extra = count == null ? 0 : topic.replies-count;
+                            void open([ReadingPosition? target]) {
+                              Navigator.push(context, MaterialPageRoute<void>(
+                                builder: (_) => TopicPage(forum,topic,target: target,markOnOpen:true,
+                                    sequence: List.of(topics))));
+                            }
                             return InkWell(
                                 key: ValueKey('${forum.host}/${topic.id}'),
-                                onTap: () => Navigator.push(
-                                    context,
-                                    MaterialPageRoute<void>(
-                                        builder: (_) => TopicPage(forum, topic,
-                                            sequence: List.of(topics)))),
+                                onTap: () => open(),
                                 child: Container(
                                     decoration: BoxDecoration(
                                         border: Border(
@@ -1169,10 +1401,13 @@ class _FeedState extends State<Feed> with AutomaticKeepAliveClientMixin {
                                                     maxLines: 2,
                                                     overflow:
                                                         TextOverflow.ellipsis,
-                                                    style: const TextStyle(
+                                                    style: TextStyle(
+                                                        color: count != null && extra <= 0
+                                                            ? Theme.of(context).colorScheme.onSurfaceVariant
+                                                            : null,
                                                         fontSize: 15,
                                                         fontWeight:
-                                                            FontWeight.w600,
+                                                            count != null && extra <= 0 ? FontWeight.w400 : FontWeight.w600,
                                                         height: 1.3)),
                                                 const SizedBox(height: 5),
                                                 Row(children: [
@@ -1202,6 +1437,23 @@ class _FeedState extends State<Feed> with AutomaticKeepAliveClientMixin {
                                                   Text('${topic.replies}',
                                                       style: const TextStyle(
                                                           fontSize: 11)),
+                                                  if (extra > 0)
+                                                    InkWell(
+                                                      borderRadius: BorderRadius.circular(12),
+                                                      onTap: () => open(ReadingPosition(number:
+                                                          count! + (forum.discourse ? 2 : 1))),
+                                                      child: Container(
+                                                        margin: const EdgeInsets.only(left:5),
+                                                        padding: const EdgeInsets.symmetric(horizontal:7,vertical:3),
+                                                        decoration: BoxDecoration(
+                                                          borderRadius: BorderRadius.circular(12),
+                                                          color:Theme.of(context).colorScheme.primaryContainer),
+                                                        child: Text('+$extra',style:TextStyle(fontSize:11,
+                                                            color:Theme.of(context).colorScheme.onPrimaryContainer))))
+                                                  else if (count != null)
+                                                    Padding(padding:const EdgeInsets.only(left:5),
+                                                      child:UiText('已读',style:TextStyle(fontSize:11,
+                                                        color:Theme.of(context).colorScheme.onSurfaceVariant))),
                                                 ]),
                                               ])),
                                         ])));
@@ -1214,16 +1466,18 @@ class TopicPage extends StatefulWidget {
   final Forum forum;
   final Topic topic;
   final VoidCallback? onLoaded;
+  final ReadingPosition? target;
+  final bool fromNotice;
+  final bool markOnOpen;
   final List<Topic> sequence;
   const TopicPage(this.forum, this.topic,
-      {this.onLoaded, this.sequence = const [], super.key});
+      {this.onLoaded, this.target, this.fromNotice = false, this.markOnOpen=false, this.sequence = const [], super.key});
   @override
   State<TopicPage> createState() => _TopicState();
 }
 
-class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
+class _TopicState extends State<TopicPage> with TickerProviderStateMixin, WidgetsBindingObserver {
   bool onlyAuthor = false, newestFirst = false, collectingReplies = false;
-  int collectionToken = 0;
   bool get flatReplies => onlyAuthor || newestFirst;
   List<Post> get orderedReplies {
     final posts = data?.posts ?? <Post>[];
@@ -1236,43 +1490,75 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
     return result;
   }
 
-  Future<void> collectReplies() async {
-    final token = ++collectionToken;
-    if (!flatReplies || data?.hasMore != true) return;
+  Discussion? normalWindow;
+  Discussion? authorWindow;
+  bool get moreInDirection => (newestFirst ? data?.hasEarlier : data?.hasMore) == true;
+
+  Future<void> selectWindow() async {
+    final base = normalWindow ?? data;
+    if(base == null) return;
+    normalWindow = base;
+    final token = ++generation;
     setState(() {
       collectingReplies = true;
+      more = false;
       moreFailed = false;
+      replyKeys.clear();
     });
     try {
-      while (mounted &&
-          token == collectionToken &&
-          flatReplies &&
-          data?.hasMore == true) {
-        if (more || loading) {
-          await Future<void>.delayed(const Duration(milliseconds: 100));
-          continue;
+      var window = base;
+      if (onlyAuthor && widget.forum.discourse && (base.hasMore || base.hasEarlier)) {
+        final author = base.original?.author ?? activeTopic.author;
+        if (author.isNotEmpty && authorWindow == null) {
+          try {
+            final filtered = await widget.forum.discussion(activeTopic,author:author);
+            if (!sameReading(token)) return;
+            // Keep the original topic even when the filtered stream omits post 1.
+            if (filtered.posts.every(isOriginalPoster) &&
+                (filtered.original != null || filtered.posts.isNotEmpty)) {
+              authorWindow = Discussion(base.body,filtered.posts,original:base.original,
+                title:base.title,category:base.category,supplements:base.supplements,
+                remaining:filtered.remaining,replyStream:filtered.replyStream);
+            }
+          } on ForumError catch (e) {
+            if (e.rateLimited || e.needsLogin || !const {'网站返回 400','网站返回 422',
+                '帖子不存在、已删除，或当前账号无权访问'}.contains(e.message)) rethrow;
+          }
         }
-        await loadMore();
-        if (moreFailed) break;
+        window = authorWindow ?? base;
       }
-    } finally {
-      if (mounted && token == collectionToken)
-        setState(() => collectingReplies = false);
+      if (!sameReading(token)) return;
+      if(newestFirst && window.hasMore) {
+        window = await widget.forum.lastWindow(activeTopic,window);
+      } else if(!newestFirst && window.hasEarlier && flatReplies) {
+        window = await widget.forum.around(activeTopic,window,
+          ReadingPosition(page:1,postId:window.earlier.firstOrNull ?? 0));
+      }
+      if(!sameReading(token))return;
+      setState(() {data = window; collectingReplies=false;});
+      if (onlyAuthor && moreInDirection && authorWindow == null) {
+        await loadMore(backwards:newestFirst);
+      } else if(!flatReplies) {
+        checkViewport();
+      }
+    } catch(e) {
+      if (!sameReading(token)) return;
+      setState((){
+        collectingReplies=false;
+        onlyAuthor=false;
+        newestFirst=false;
+        data=base;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:UiText(e.toString())));
     }
   }
 
   void changeReplyView(String value) {
-    setState(() {
-      replyKeys.clear();
-      if (value == 'author') onlyAuthor = !onlyAuthor;
-      if (value == 'order') newestFirst = !newestFirst;
-      collectionToken++;
-      collectingReplies = false;
-    });
-    if (flatReplies)
-      collectReplies();
-    else
-      checkViewport();
+    if(loading || locating) return;
+    if(!flatReplies) normalWindow=data;
+    if(value=='author') onlyAuthor=!onlyAuthor;
+    if(value=='order') newestFirst=!newestFirst;
+    selectWindow();
   }
 
   final collapsedReplies = <int>{};
@@ -1326,7 +1612,8 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
   }
 
   List<Post> get visibleReplies {
-    if (flatReplies) return data?.hasMore == true ? <Post>[] : orderedReplies;
+    if (collectingReplies) return [];
+    if (flatReplies) return orderedReplies;
     final posts = threadPosts;
     final byId = {for (final p in posts) p.id: p};
     return posts.where((post) {
@@ -1346,62 +1633,206 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
     final uri = Uri.tryParse(post.parentLink);
     if (uri != null && uri.hasAuthority && uri.host != widget.forum.host)
       return;
-    final target = post.parentId ??
-        int.tryParse(RegExp(r'(?:r_|reply)(\d+)')
-                .firstMatch(uri?.fragment ?? '')
-                ?.group(1) ??
-            '');
-    final targetPage = int.tryParse(uri?.queryParameters['p'] ?? '');
-    if (targetPage != null && targetPage > 0) {
-      while (mounted &&
-          data != null &&
-          data!.page < targetPage &&
-          data!.hasMore &&
-          !more &&
-          !moreFailed) {
-        await loadMore();
+    final linked = uri == null ? null : ReadingPosition.fromV2Link(uri);
+    await goToPosition(ReadingPosition(postId: post.parentId ?? linked?.postId ?? 0,
+        number: post.parentNumber ?? linked?.number ?? 0, page: linked?.page ?? 0));
+  }
+
+  late String readingKey = RecentStore.instance.positionKey(widget.forum, activeTopic.id);
+  late ReadingPosition? offer = widget.fromNotice || widget.target != null
+      ? null : RecentStore.instance.positions[readingKey];
+  late ReadingPosition? entryTarget = widget.target;
+  late bool protectProgress = widget.fromNotice || (widget.target != null && !widget.markOnOpen);
+  bool userScrolled = false, locating = false;
+  int? highlighted;
+  Timer? highlightTimer;
+  final bodyKey = GlobalKey();
+  String? pendingKey;
+  ReadingPosition? pendingPoint;
+
+  // Measure a mounted row relative to the scroll viewport, including the intra-row offset.
+  (double, double)? rowBounds(GlobalKey key) {
+    final box = key.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.attached || !box.hasSize) return null;
+    final viewport = RenderAbstractViewport.maybeOf(box);
+    if (viewport == null) return null;
+    return (viewport.getOffsetToReveal(box, 0).offset, box.size.height);
+  }
+
+  void samplePosition() {
+    if (!userScrolled || protectProgress || locating || !scroll.hasClients || data == null ||
+        RecentStore.instance.positionKey(widget.forum, activeTopic.id) != readingKey) return;
+    final point = currentPosition();
+    if (point != null) { pendingKey = readingKey; pendingPoint = point; }
+  }
+
+  ReadingPosition? currentPosition() {
+    if(!scroll.hasClients || data==null) return null;
+    final y = scroll.offset.clamp(0.0, scroll.position.maxScrollExtent);
+    final body = rowBounds(bodyKey);
+    ReadingPosition? point;
+    if (body != null && y < body.$1 + body.$2) {
+      point = ReadingPosition(offset: y < 8 ? 0 : y.toDouble());
+    } else {
+      Post? nearest;
+      double best = double.infinity, inside = 0;
+      for (final post in data!.posts) {
+        final key = replyKeys[post.id];
+        final bounds = key == null ? null : rowBounds(key);
+        if (bounds == null) continue;
+        final delta = y - bounds.$1;
+        final distance = delta < 0 ? -delta : (delta - bounds.$2).clamp(0.0, double.infinity);
+        if (distance < best) {
+          best = distance; nearest = post; inside = delta.clamp(0.0, bounds.$2);
+          if (distance == 0) break;
+        }
       }
+      if (nearest != null) point = ReadingPosition(postId: nearest.id,
+          number: nearest.number, page: nearest.sourcePage, offset: inside);
     }
-    if (!mounted) return;
-    if (target == null || data?.posts.any((p) => p.id == target) != true) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: UiText('未找到可访问的上层回复')));
-      return;
+    return point;
+  }
+
+  ReadingPosition? returnTo;
+  int get lastFloor {
+    final window = flatReplies ? normalWindow ?? data : data;
+    if (window == null) return 1;
+    final loaded = window.posts.fold<int>(1,(n,p)=>p.number>n?p.number:n);
+    if(!window.hasMore) return loaded;
+    final estimate = widget.forum.discourse ? window.replyStream.length+1 :
+        (activeTopic.replies>loaded ? activeTopic.replies :
+        window.pages*(window.publicApi?20:100));
+    return estimate>loaded?estimate:loaded;
+  }
+
+  Future<void> floorPicker() async {
+    final topic = activeTopic;
+    final floor = await showModalBottomSheet<int>(context:context,
+        isScrollControlled:true,showDragHandle:true,
+        builder:(_)=>FloorPicker(current:currentPosition()?.number??0,last:lastFloor));
+    if(!mounted || floor==null || topic!=activeTopic) return;
+    await goToPosition(ReadingPosition(number:floor<0?lastFloor:floor),last:floor<0);
+  }
+
+  void persistPosition() {
+    if (pendingPoint != null && pendingKey != null) {
+      RecentStore.instance.savePosition(pendingKey!, pendingPoint!);
+      pendingPoint = null;
     }
-    setState(() {
-      collapsedReplies.clear();
-      onlyAuthor = false;
-      collectionToken++;
-      collectingReplies = false;
-    });
-    await WidgetsBinding.instance.endOfFrame;
-    final i = visibleReplies.indexWhere((p) => p.id == target);
-    if (i < 0 || !scroll.hasClients) return;
-    for (var attempt = 0; attempt < 12 && mounted; attempt++) {
-      final context = replyKeys[target]?.currentContext;
-      if (context != null) {
-        await Scrollable.ensureVisible(context,
-            duration: const Duration(milliseconds: 250), alignment: .15);
-        return;
+  }
+
+  bool observeReading(ScrollNotification n) {
+    if (n.depth != 0 || locating || protectProgress || loading) return false;
+    if (n is ScrollUpdateNotification && n.dragDetails != null) userScrolled = true;
+    if (userScrolled && n is ScrollEndNotification) {
+      samplePosition();
+      persistPosition();
+      userScrolled = false;
+    }
+    return false;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) { samplePosition(); persistPosition(); }
+  }
+
+  @override
+  void deactivate() {
+    samplePosition();
+    persistPosition();
+    super.deactivate();
+  }
+
+  bool sameReading(int token) => mounted && token == generation;
+
+  Future<bool> revealRow(int id, double offset, int token) async {
+    final posts = visibleReplies;
+    final index = posts.indexWhere((p) => p.id == id);
+    if (index < 0) return false;
+    double low = 0, high = double.infinity;
+    for (var step = 0; step < 32 && sameReading(token) && scroll.hasClients; step++) {
+      final key = replyKeys[id];
+      final bounds = key == null ? null : rowBounds(key);
+      if (bounds != null) {
+        final y = bounds.$1 + offset.clamp(0.0, (bounds.$2 - 1).clamp(0.0, double.infinity));
+        scroll.jumpTo(y.clamp(0.0, scroll.position.maxScrollExtent));
+        return true;
       }
-      final items = visibleReplies.length;
-      final guess = scroll.position.maxScrollExtent * ((i + 1) / (items + 1));
-      final adjusted = attempt == 0
-          ? guess
-          : (scroll.offset +
-              (i >
-                          (visibleReplies.indexWhere(
-                              (p) => replyKeys[p.id]?.currentContext != null))
-                      ? 1
-                      : -1) *
-                  scroll.position.viewportDimension *
-                  .7);
-      scroll.jumpTo(adjusted.clamp(0.0, scroll.position.maxScrollExtent));
+      final visible = <int>[];
+      for (var i = 0; i < posts.length; i++) {
+        if (replyKeys[posts[i].id]?.currentContext != null) visible.add(i);
+      }
+      if (visible.isEmpty || index > visible.last) { low = scroll.offset; }
+      else if (index < visible.first) { high = scroll.offset; }
+      final max = scroll.position.maxScrollExtent;
+      final guess = step == 0 ? max * (index + 1) / (posts.length + 1)
+          : (low + high.clamp(low, max < low ? low : max)) / 2;
+      scroll.jumpTo(guess.clamp(0.0, max));
       await WidgetsBinding.instance.endOfFrame;
     }
-    if (mounted)
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: UiText('未能定位该回复，请继续滚动查看')));
+    return false;
+  }
+
+  Future<void> goToPosition(ReadingPosition point, {bool last=false,bool remember=true}) async {
+    final initial = flatReplies ? normalWindow ?? data : data;
+    if (initial == null || loading || locating || !scroll.hasClients) return;
+    final origin = remember ? currentPosition() : null;
+    final token = ++generation;
+    userScrolled = false;
+    setState(() { locating = true; more = false; collectingReplies = false; });
+    try {
+      final body = !last && (point.isBody || (widget.forum.discourse && point.number == 1));
+      bool matches(Post p) => point.postId > 0 ? p.id == point.postId : p.number == point.number;
+      var window = initial;
+      if (last) {
+        window = await widget.forum.lastWindow(activeTopic,initial);
+        if (window.posts.isNotEmpty) {
+          final end = window.posts.reduce((a,b)=>a.number>b.number?a:b);
+          point = ReadingPosition(postId:end.id,number:end.number,page:end.sourcePage);
+        }
+      } else if (!body && !window.posts.any(matches)) {
+        window = await widget.forum.around(activeTopic, initial, point);
+      }
+      if (!sameReading(token)) return;
+      var post = window.posts.where(matches).firstOrNull;
+      final exact = post != null || body;
+      if (!body && post == null && window.posts.isNotEmpty && point.number > 0) {
+        post = window.posts.reduce((a,b) => (a.number - point.number).abs() <= (b.number - point.number).abs() ? a : b);
+      }
+      setState(() {
+        data = window; collapsedReplies.clear(); onlyAuthor = false; newestFirst = false;
+      });
+      await WidgetsBinding.instance.endOfFrame;
+      if (!sameReading(token) || !scroll.hasClients) return;
+      if (body || post == null) scroll.jumpTo(0);
+      await WidgetsBinding.instance.endOfFrame;
+      if (!sameReading(token) || !scroll.hasClients) return;
+      var reached = false;
+      if (body) {
+        final box = rowBounds(bodyKey);
+        scroll.jumpTo(point.offset.clamp(0.0, (box?.$2 ?? 0.0).clamp(0.0, scroll.position.maxScrollExtent)));
+        reached = true;
+      } else if (post != null) {
+        reached = await revealRow(post.id, exact ? point.offset : 0, token);
+      }
+      if (!sameReading(token)) return;
+      if (reached) {
+        setState(() { highlighted = post?.id ?? 0; offer = null; returnTo=origin; });
+        highlightTimer?.cancel();
+        highlightTimer = Timer(const Duration(milliseconds: 1600), () {
+          if (mounted) setState(() => highlighted = null);
+        });
+      }
+      if (!exact || !reached) ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: UiText(reached ? '该回复不可见，已定位到附近楼层' : '未能定位该回复')));
+    } catch (e) {
+      if (sameReading(token)) ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: UiText(e.toString()), action: SnackBarAction(label: uiTr(context,'重试'),
+              onPressed: () { if (sameReading(token)) goToPosition(point); })));
+    } finally {
+      if (sameReading(token)) setState(() => locating = false);
+    }
   }
 
   late final pageSlide = AnimationController.unbounded(vsync: this);
@@ -1413,19 +1844,12 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
   Duration swipeTime = Duration.zero;
   int? swipePointer;
   bool textSelected = false;
-  final previewCache = <int, Discussion>{};
-  final previewText = <int, String>{};
-  Timer? previewTimer;
-  void schedulePreviews() {
-    previewTimer?.cancel();
-    previewTimer = Timer(const Duration(milliseconds: 450), () {
-      if (!mounted || draggingTopic || switchingTopic) return;
-      warmPreview(adjacent(-1));
-      warmPreview(adjacent(1));
-    });
+  bool actionsChanged = false;
+  void changedAction() {
+    actionsChanged=true;
+    ReaderStore.instance.forgetTopic(readingKey);
   }
-
-  final previewPending = <int>{};
+  final previewCache = <int, Discussion>{};
   late final List<Topic> sequence =
       {for (final t in widget.sequence) t.id: t}.values.toList();
   Topic? adjacent(int direction) {
@@ -1433,26 +1857,6 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
     final index = items.indexWhere((t) => t.id == activeTopic.id);
     final next = index + direction;
     return index < 0 || next < 0 || next >= items.length ? null : items[next];
-  }
-
-  Future<void> warmPreview(Topic? topic) async {
-    if (topic == null ||
-        previewCache.containsKey(topic.id) ||
-        !previewPending.add(topic.id)) return;
-    try {
-      final result = await widget.forum.discussion(topic);
-      if (mounted &&
-          (adjacent(-1)?.id == topic.id || adjacent(1)?.id == topic.id)) {
-        previewCache[topic.id] = result;
-        previewText[topic.id] =
-            html_parser.parse(result.body).body?.text.trim() ?? '';
-        if (!draggingTopic && !switchingTopic) setState(() {});
-      }
-    } catch (_) {
-      // Preview failure must not interrupt reading; normal opening can retry.
-    } finally {
-      previewPending.remove(topic.id);
-    }
   }
 
   Future<void> settleCards({int? direction}) async {
@@ -1491,10 +1895,23 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
               .orCancel,
         ]);
         if (!mounted) return;
-        if (data != null) previewCache[activeTopic.id] = data!;
+        if (data != null && !loading && error == null && !actionsChanged && !flatReplies && !data!.hasEarlier) {
+          previewCache[activeTopic.id] = data!;
+        }
+        samplePosition();
+        persistPosition();
+        userScrolled = false;
+        actionsChanged = false;
         setState(() {
           activeTopic = next;
-          collectionToken++;
+          readingKey = RecentStore.instance.positionKey(widget.forum, next.id);
+          offer = RecentStore.instance.positions[readingKey];
+          entryTarget = null;
+          highlighted = null;
+          protectProgress = false;
+          locating = false;
+          normalWindow = authorWindow = null;
+          returnTo = null;
           collectingReplies = false;
           onlyAuthor = false;
           newestFirst = false;
@@ -1511,15 +1928,11 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
 
         final keep = {adjacent(-1)?.id, adjacent(1)?.id};
         previewCache.removeWhere((id, _) => !keep.contains(id));
-        previewText.removeWhere((id, _) => !keep.contains(id));
       }
     } on TickerCanceled {
       return;
     }
-    if (mounted) {
-      setState(() => switchingTopic = false);
-      schedulePreviews();
-    }
+    if (mounted) setState(() => switchingTopic = false);
   }
 
   void pointerDown(PointerDownEvent event) {
@@ -1548,8 +1961,6 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
       if (delta.dx.abs() < 18 || delta.dx.abs() < delta.dy.abs() * 1.8) return;
       FocusManager.instance.primaryFocus?.unfocus();
       setState(() => draggingTopic = true);
-      warmPreview(adjacent(-1));
-      warmPreview(adjacent(1));
     }
     final travel =
         delta.dx.sign * (delta.dx.abs() - 18).clamp(0.0, double.infinity);
@@ -1592,15 +2003,20 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
         error == null &&
         !more &&
         !collectingReplies &&
+        !locating && entryTarget == null &&
         !moreFailed &&
-        data?.hasMore == true) loadMore();
+        (!flatReplies || (scroll.position.isScrollingNotifier.value &&
+            scroll.position.pixels>0)) &&
+        moreInDirection) loadMore(backwards:newestFirst);
   }
 
   void checkViewport() =>
       WidgetsBinding.instance.addPostFrameCallback((_) => nearEnd());
   @override
   void dispose() {
-    previewTimer?.cancel();
+
+    WidgetsBinding.instance.removeObserver(this);
+    highlightTimer?.cancel();
     pageSlide.dispose();
     cardInset.dispose();
     showBackToTop.dispose();
@@ -1640,18 +2056,39 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
       data?.title.isNotEmpty == true ? data!.title : activeTopic.title;
   Discussion? data;
   String? error;
+  String? accessAction;
+  Future<void> copyLink(Uri url) async {
+    var message = '链接已复制';
+    try {
+      await Clipboard.setData(ClipboardData(text: url.toString()));
+    } catch (_) {
+      message = '复制失败，请重试';
+    }
+    if (mounted) ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: UiText(message), duration: const Duration(seconds: 2)));
+  }
   bool errorNeedsLogin = false;
   bool loading = true, more = false;
   @override
   void initState() {
     super.initState();
     scroll.addListener(nearEnd);
+    WidgetsBinding.instance.addObserver(this);
     reload();
   }
 
   Future<void> reload({Discussion? cached}) async {
     final token = ++generation;
+    final key = readingKey;
+    final store = ReaderStore.instance;
+    final revision = store.revision;
+    final showCache = data == null && cached == null && entryTarget == null &&
+        widget.forum.transport == Session.request;
     setState(() {
+      if (showCache) data = store.topic(key);
+      normalWindow = authorWindow = null;
+      collectingReplies = false;
       loading = true;
       error = null;
       more = false;
@@ -1661,6 +2098,16 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
       final result = cached ?? await widget.forum.discussion(activeTopic);
       if (mounted && token == generation) {
         setState(() => data = result);
+        if (widget.forum.transport == Session.request && !result.hasEarlier &&
+            revision == store.revision && key == '${readerScope(widget.forum)}${activeTopic.id}') {
+          store.putTopic(key,result);
+        }
+        if (!protectProgress || widget.markOnOpen) {
+          final count = widget.forum.discourse && result.replyStream.isNotEmpty
+              ? result.replyStream.length
+              : result.pages==1 ? result.posts.length : activeTopic.replies;
+          if(count>0 || result.pages==1) store.mark(key,count);
+        }
         RecentStore.instance.visit(
             widget.forum,
             Topic(activeTopic.id,
@@ -1670,48 +2117,93 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
                     ? activeTopic.category
                     : result.category));
         widget.onLoaded?.call();
-        schedulePreviews();
+        var point = entryTarget;
+        if (point!=null && widget.markOnOpen && widget.forum.discourse) {
+          final index=point.number-2;
+          if(index>=0 && index<result.replyStream.length) {
+            point=ReadingPosition(number:point.number,postId:result.replyStream[index]);
+          }
+        }
+        if (point != null) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (sameReading(token)) {
+              entryTarget = null;
+              goToPosition(point!,remember:false);
+            }
+          });
+        }
       }
     } catch (e) {
-      if (mounted && token == generation)
+      if (mounted && token == generation) {
         setState(() {
           error = e.toString();
           errorNeedsLogin = e is ForumError && e.needsLogin;
+          accessAction = ForumError.actionFor(e);
+          if ((e is ForumError && e.needsLogin && !e.verification) || error == '帖子不存在、已删除，或当前账号无权访问') {
+            store.forgetTopic(key);
+            data = null;
+          }
         });
+      }
     } finally {
       if (mounted && token == generation) {
         setState(() => loading = false);
-        if (flatReplies && data?.hasMore == true) collectReplies();
-        checkViewport();
+        if (error == null && flatReplies) {
+          selectWindow();
+        } else {
+          checkViewport();
+        }
       }
     }
   }
 
-  Future<void> loadMore() async {
-    if (more || loading || data?.hasMore != true) return;
+  Future<void> loadMore({bool backwards = false}) async {
+    if (more || loading || locating || data == null ||
+        !(backwards ? data!.hasEarlier : data!.hasMore)) return;
     final token = generation;
     setState(() {
       more = true;
       moreFailed = false;
     });
     try {
-      final result = await widget.forum.discussion(activeTopic, previous: data);
+      final result = await widget.forum.discussion(activeTopic, previous: data, backwards: backwards);
       if (mounted && token == generation) setState(() => data = result);
     } catch (e) {
       if (mounted && token == generation) {
         setState(() => moreFailed = true);
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: UiText(e.toString())));
+        final action = ForumError.actionFor(e);
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: UiText(e.toString()),
+            action: action == null ? null : SnackBarAction(label: uiTr(context, action),
+              onPressed: () async {
+                if(!mounted || token!=generation) return;
+                if (!await authenticate(context,widget.forum)) return;
+                if(mounted && token==generation) loadMore(backwards:backwards);
+              })));
       }
     } finally {
       if (mounted && token == generation) {
         setState(() => more = false);
-        checkViewport();
+        if (!flatReplies) checkViewport();
       }
     }
   }
 
   Future<void> compose([Post? post]) async {
+    if (post!=null) {
+      final existing = ReaderStore.instance.drafts['${readerScope(widget.forum)}${activeTopic.id}'];
+      final target = existing?['target'];
+      if(existing!=null && (target is! List || target.first != post.id)) {
+        final useDraft=await showDialog<bool>(context:context,builder:(dialog)=>AlertDialog(
+          title:const UiText('此帖有未发送的草稿'),
+          content:const UiText('草稿的回复对象不同。继续编辑会保留原回复对象。'),
+          actions:[
+            TextButton(onPressed:()=>Navigator.pop(dialog,false),child:const UiText('取消')),
+            FilledButton(onPressed:()=>Navigator.pop(dialog,true),child:const UiText('继续编辑')),
+          ]));
+        if(!mounted || useDraft!=true)return;
+      }
+    }
     final sent = await Navigator.push<bool>(
         context,
         MaterialPageRoute(
@@ -1726,6 +2218,7 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
         onSelectionChanged: (selection) =>
             textSelected = selection?.plainText.isNotEmpty == true,
         child: HtmlWidget(body,
+            factoryBuilder: ReaderWidgetFactory.new,
             onTapImage: (image) {
               final sources = image.sources.toList();
               if (sources.isEmpty) return;
@@ -1736,13 +2229,20 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
                 previewImage(context, targets[source]!, images: gallery);
             },
             textStyle: const TextStyle(fontSize: 14, height: 1.35),
-            customStylesBuilder: (element) =>
-                element.localName == 'p' ? {'margin': '4px 0'} : null,
+            customStylesBuilder: (element) {
+              if (element.localName == 'a' && AppPreferences.instance.isPlain) {
+                return {'color': Theme.of(context).brightness == Brightness.dark
+                    ? '#9cbedc' : '#37678e'};
+              }
+              return element.localName == 'p' ? {'margin': '4px 0'} : null;
+            },
             customWidgetBuilder: (element) {
               if (element.localName == 'blockquote' ||
                   (element.localName == 'aside' &&
                       element.classes.contains('quote'))) {
                 return ExpansionTile(
+                    backgroundColor: AppPreferences.instance.isPlain ? Theme.of(context).colorScheme.surfaceContainer : null,
+                    collapsedBackgroundColor: AppPreferences.instance.isPlain ? Theme.of(context).colorScheme.surfaceContainer : null,
                     dense: true,
                     tilePadding: EdgeInsets.zero,
                     childrenPadding: const EdgeInsets.only(left: 10, bottom: 6),
@@ -1771,14 +2271,21 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
                     images: gallery);
                 return true;
               }
-              final match =
-                  RegExp(r'^/t/(?:[^/]+/)?(\d+)').firstMatch(uri.path);
+              final match = RegExp(r'^/t/(?:[^/\d][^/]*/)?(\d+)(?:/(\d+))?/?$').firstMatch(uri.path);
               if (uri.host == widget.forum.host && match != null) {
+                final number = int.tryParse(match[2] ?? '');
+                final target = widget.forum.discourse
+                    ? (number == null ? null : ReadingPosition(number: number))
+                    : ReadingPosition.fromV2Link(uri);
+                if (target != null && int.parse(match[1]!) == activeTopic.id) {
+                  await goToPosition(target);
+                  return true;
+                }
                 Navigator.push(
                     context,
                     MaterialPageRoute<void>(
                         builder: (_) => TopicPage(widget.forum,
-                            Topic(int.parse(match.group(1)!), '主题'))));
+                            Topic(int.parse(match.group(1)!), '主题'), target: target)));
                 return true;
               }
               return openExternal(uri);
@@ -1875,14 +2382,10 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
                                   ? {'margin': '4px 0'}
                                   : null)
                         else if (topic.preview.isNotEmpty)
-                          HtmlWidget(topic.preview,
-                              baseUrl: widget.forum.url('/'),
-                              textStyle:
-                                  const TextStyle(fontSize: 14, height: 1.35))
+                          Text(html_parser.parseFragment(topic.preview).text ?? '',
+                              maxLines: 6, overflow: TextOverflow.ellipsis)
                         else
-                          const Padding(
-                              padding: EdgeInsets.all(20),
-                              child: LinearProgressIndicator()),
+                          const SizedBox(height: 24),
                         if (preview != null) ...[
                           for (final entry in preview.supplements.indexed)
                             Container(
@@ -2026,24 +2529,12 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
                                       child: RepaintBoundary(child: page))));
                       return Stack(fit: StackFit.expand, children: [
                         ...[
-                          if (previousPage != null)
-                            Offstage(
-                                offstage: inset == 0,
-                                child: IgnorePointer(
-                                    child: ExcludeSemantics(
-                                        child: card(
-                                            previousPage,
-                                            pageSlide.value - 1,
-                                            'previous-topic-card')))),
-                          if (nextPage != null)
-                            Offstage(
-                                offstage: inset == 0,
-                                child: IgnorePointer(
-                                    child: ExcludeSemantics(
-                                        child: card(
-                                            nextPage,
-                                            pageSlide.value + 1,
-                                            'next-topic-card')))),
+                          if (inset > 0 && previousPage != null)
+                            IgnorePointer(child: ExcludeSemantics(child: card(
+                                previousPage, pageSlide.value - 1, 'previous-topic-card'))),
+                          if (inset > 0 && nextPage != null)
+                            IgnorePointer(child: ExcludeSemantics(child: card(
+                                nextPage, pageSlide.value + 1, 'next-topic-card'))),
                         ],
                         card(child!, pageSlide.value, 'current-topic-card'),
                       ]);
@@ -2075,16 +2566,15 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
             leadingWidth: 44,
             titleSpacing: 0,
             actions: [
-              if (!widget.forum.discourse ||
-                  (!flatReplies &&
-                      threadPosts.any((p) =>
-                          p.parentId != null &&
-                          ['c', 'd'].contains(p.threadStyle))))
-                PopupMenuButton<String>(
+              PopupMenuButton<String>(
                     tooltip: uiTr(context, '回复展开选项'),
                     constraints:
                         const BoxConstraints(minWidth: 0, maxWidth: 148),
                     onSelected: (value) async {
+                      if (value == 'copy') {
+                        await copyLink(widget.forum.topicUrl(activeTopic.id));
+                        return;
+                      }
                       if (value == 'style') {
                         await Navigator.push(
                             context,
@@ -2094,7 +2584,7 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
                         if (mounted) {
                           collapsedReplies.clear();
                           previewCache.clear();
-                          previewText.clear();
+
                           await reload();
                         }
                         return;
@@ -2112,6 +2602,10 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
                       });
                     },
                     itemBuilder: (_) => [
+                          const PopupMenuItem(
+                              value: 'copy',
+                              padding: EdgeInsets.symmetric(horizontal: 12),
+                              child: UiText('复制帖子链接')),
                           if (!widget.forum.discourse)
                             const PopupMenuItem(
                                 value: 'style',
@@ -2149,30 +2643,52 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
         bottomNavigationBar: SafeArea(
             child: Padding(
                 padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
-                child: FilledButton.icon(
-                    onPressed: () => compose(),
-                    icon: const Icon(Icons.edit_outlined),
-                    label: const UiText('写回复')))),
+                child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  if (offer != null && data != null) Row(children: [
+                    Expanded(child: UiText(offer!.label)),
+                    TextButton(onPressed: locating ? null : () => goToPosition(offer!),
+                        child: const UiText('继续阅读')),
+                    IconButton(tooltip: uiTr(context,'关闭'), icon: const Icon(Icons.close, size: 17),
+                        onPressed: () => setState(() => offer = null)),
+                  ]),
+                  Row(children:[
+                    if (returnTo!=null)
+                      IconButton(tooltip:uiTr(context,'返回刚才位置'),
+                        onPressed:locating || loading?null:()=>goToPosition(returnTo!,remember:false),
+                        icon:const Icon(Icons.undo_rounded)),
+                    Expanded(child:FilledButton.icon(onPressed: () => compose(), icon: const Icon(Icons.edit_outlined),
+                      label: const UiText('写回复'))),
+                    if(data!=null && (data!.posts.isNotEmpty || data!.hasMore || flatReplies))
+                      IconButton(tooltip:uiTr(context,'楼层导航'),
+                        onPressed:locating || loading ? null:floorPicker,
+                        icon: const Icon(Icons.format_list_numbered_rounded)),
+                  ]),
+                ]))),
         body: SafeArea(
             child: RefreshIndicator(
                 onRefresh: reload,
-                child: ListView.builder(
+                child: NotificationListener<ScrollNotification>(
+                  onNotification: observeReading,
+                  child: ListView.builder(
                     controller: scroll,
                     padding: const EdgeInsets.fromLTRB(12, 12, 12, 72),
                     itemCount: replies.length + 2,
                     itemBuilder: (context, index) {
                       if (index == 0)
                         return Column(
+                            key: bodyKey,
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
                               Container(
                                   padding: const EdgeInsets.all(12),
                                   decoration: BoxDecoration(
-                                      color: Theme.of(context)
+                                      color: highlighted == 0 ? Theme.of(context).colorScheme.secondaryContainer : Theme.of(context)
                                           .colorScheme
                                           .surfaceContainerLow,
-                                      borderRadius: BorderRadius.circular(12),
-                                      border: Border.all(
+                                      borderRadius: AppPreferences.instance.isPlain ? null : BorderRadius.circular(12),
+                                      border: AppPreferences.instance.isPlain
+                                          ? Border(bottom: BorderSide(color: Theme.of(context).colorScheme.outlineVariant))
+                                          : Border.all(
                                           color: Theme.of(context)
                                               .colorScheme
                                               .outlineVariant
@@ -2312,6 +2828,10 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
                                                   widget.forum,
                                                   activeTopic.id,
                                                   data!.original!.id,
+                                                  source: data!.original,
+                                                  bookmarked: data!.original!.bookmarked,
+                                                  votes: data!.original!.votes,
+                                                  onChanged: changedAction,
                                                   liked: data!.original!.liked,
                                                   likes: data!.original!.likes,
                                                   original: true,
@@ -2325,9 +2845,10 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
                                           Problem(
                                               error!,
                                               reload,
-                                              () => authenticate(
-                                                      context, widget.forum)
-                                                  .then((_) => reload()),
+                                              () async {
+                                                if (await authenticate(context,widget.forum) && mounted) await reload();
+                                              },
+                                              loginLabel: accessAction ?? '去登录',
                                               needsLogin: errorNeedsLogin),
                                       ])),
                               if (data != null) ...[
@@ -2335,9 +2856,8 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
                                 Row(children: [
                                   Expanded(
                                       child: UiText(
-                                          flatReplies && !data!.hasMore
-                                              ? '回复 · ${replies.length}'
-                                              : '回复 · ${data!.posts.length}',
+                                          onlyAuthor ? '回复 · ${replies.length}'
+                                              : '回复 · ${data!.replyStream.isNotEmpty ? data!.replyStream.length : data!.pages>1 && activeTopic.replies>data!.posts.length ? activeTopic.replies : data!.posts.length}',
                                           style: const TextStyle(
                                               fontSize: 12,
                                               fontWeight: FontWeight.w600))),
@@ -2376,25 +2896,20 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
                                           style:
                                               const TextStyle(fontSize: 12))),
                                 ]),
+                                if (!flatReplies && data!.hasEarlier) TextButton(onPressed: more ? null : () => loadMore(backwards: true),
+                                    child: const UiText('加载更早的回复')),
                               ],
                             ]);
                       if (index == replies.length + 1) {
                         if (data == null) return const SizedBox.shrink();
-                        if (flatReplies && data!.hasMore) {
-                          if (moreFailed)
-                            return TextButton(
-                                onPressed: collectReplies,
-                                child: const UiText('回复加载失败，点击重试'));
-                          return Padding(
-                              padding: const EdgeInsets.all(16),
-                              child: Column(children: [
-                                const CircularProgressIndicator(),
-                                const SizedBox(height: 8),
-                                UiText(
-                                    '正在加载全部回复以确保顺序和筛选完整，已加载 ${data!.posts.length} 条')
-                              ]));
+                        if (collectingReplies) return const LinearProgressIndicator();
+                        if (flatReplies && moreInDirection) {
+                          return Center(child:TextButton(
+                            onPressed:more?null:()=>loadMore(backwards:newestFirst),
+                            child:UiText(more?'正在加载…':moreFailed?'加载失败，点击重试':
+                              onlyAuthor?'继续查找楼主回复':'加载更早的回复')));
                         }
-                        return data!.hasMore
+                        return moreInDirection
                             ? moreFailed
                                 ? TextButton(
                                     onPressed: loadMore,
@@ -2448,6 +2963,7 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
                                 padding:
                                     const EdgeInsets.symmetric(vertical: 7),
                                 decoration: BoxDecoration(
+                                    color: highlighted == post.id ? Theme.of(context).colorScheme.secondaryContainer : null,
                                     border: Border(
                                         bottom: BorderSide(
                                             color: Theme.of(context)
@@ -2608,10 +3124,14 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
                                     TimeLabel(post.createdAt,
                                         fallback: post.timeLabel),
                                     const SizedBox(width: 6),
-                                    Text('#${post.number}',
-                                        style: const TextStyle(fontSize: 11)),
+                                    Tooltip(message: uiTr(context,'复制回复链接'),
+                                      child: InkWell(
+                                        onTap: () => copyLink(widget.forum.replyUrl(activeTopic.id,post)),
+                                        child: Padding(padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 3),
+                                          child: Text('#${post.number}', style: const TextStyle(fontSize: 11))))),
                                     SocialBar(
                                         widget.forum, activeTopic.id, post.id,
+                                        onChanged: changedAction,
                                         liked: post.liked,
                                         likes: post.likes,
                                         page: post.sourcePage,
@@ -2701,7 +3221,44 @@ class _TopicState extends State<TopicPage> with TickerProviderStateMixin {
                                                           .onSurfaceVariant)))),
                                 ]))),
                       ]);
-                    }))));
+                    })))));
+  }
+}
+
+Future<void> openDrafts(BuildContext context, Forum forum) async {
+  final store = ReaderStore.instance;
+  final prefix = readerScope(forum);
+  final choice = await showModalBottomSheet<Map>(
+    context:context, showDragHandle:true,
+    builder:(sheet)=>SafeArea(child:ListenableBuilder(listenable:store,builder:(_,__) {
+      final rows=store.drafts.entries.where((e)=>e.key.startsWith(prefix)).toList()
+        ..sort((a,b)=> (b.value['time'] as int).compareTo(a.value['time']));
+      return ListView(shrinkWrap:true,children:[
+        const ListTile(title:UiText('草稿箱')),
+        if(rows.isEmpty) const ListTile(title:UiText('暂无草稿')),
+        for(final row in rows) ListTile(
+          leading:Icon(row.value['id']==0 ? Icons.edit_outlined : Icons.reply),
+          title:Text(row.value['id']==0 ? row.value['title'] : row.value['topic'],
+              maxLines:1,overflow:TextOverflow.ellipsis),
+          subtitle:Text(row.value['body'],maxLines:2,overflow:TextOverflow.ellipsis),
+          onTap:()=>Navigator.pop(sheet,row.value),
+          trailing:IconButton(icon:const Icon(Icons.delete_outline),onPressed:() async {
+            final ok=await showDialog<bool>(context:sheet,builder:(d)=>AlertDialog(
+              title:const UiText('删除这份草稿？'),actions:[
+                TextButton(onPressed:()=>Navigator.pop(d,false),child:const UiText('取消')),
+                TextButton(onPressed:()=>Navigator.pop(d,true),child:const UiText('删除')),
+              ]));
+            if(ok==true)store.draft(row.key,null);
+          })),
+      ]);
+    })));
+  if(choice==null || !context.mounted || readerScope(forum)!=prefix)return;
+  final topic=Topic(choice['id'],choice['topic']);
+  final result=await Navigator.push<Object>(context,MaterialPageRoute(
+    builder:(_)=>Composer(forum,topic,creating:topic.id==0)));
+  if(context.mounted && (result is Topic || result==true)) {
+    await Navigator.push(context,MaterialPageRoute<void>(
+        builder:(_)=>TopicPage(forum,result is Topic ? result : topic)));
   }
 }
 
@@ -2716,20 +3273,26 @@ class Composer extends StatefulWidget {
   State<Composer> createState() => _ComposerState();
 }
 
-class _ComposerState extends State<Composer> {
+class _ComposerState extends State<Composer> with WidgetsBindingObserver {
   final title = TextEditingController();
   final tags = TextEditingController();
   ForumSection? section;
   List<ForumSection> sections = [];
   Future<void> pickSection() async {
     String query = '';
+    final pins=store.pins(readerScope(widget.forum));
+    final ordered=[
+      for(final pin in pins) ...sections.where(pin.matches),
+      ...sections.where((s)=>!pins.any(s.matches)),
+    ];
     final chosen = await showModalBottomSheet<ForumSection>(
         context: context,
         isScrollControlled: true,
         builder: (c) => StatefulBuilder(
             builder: (c, update) => SafeArea(
+                minimum:EdgeInsets.only(bottom:MediaQuery.viewInsetsOf(c).bottom),
                 child: SizedBox(
-                    height: MediaQuery.sizeOf(c).height * .75,
+                    height: (MediaQuery.sizeOf(c).height-MediaQuery.viewInsetsOf(c).bottom)*.85,
                     child: Padding(
                         padding: const EdgeInsets.all(16),
                         child: Column(children: [
@@ -2740,24 +3303,25 @@ class _ComposerState extends State<Composer> {
                                   hintText: uiTr(context, '搜索名称')),
                               onChanged: (s) =>
                                   update(() => query = s.toLowerCase())),
-                          Expanded(
-                              child: ListView(children: [
-                            for (final s in sections.where((s) =>
-                                '${s.parentName} ${s.name} ${s.id}'
-                                    .toLowerCase()
-                                    .contains(query)))
-                              ListTile(
-                                  dense: true,
-                                  title: Text(s.name),
-                                  subtitle: s.parentName.isEmpty
-                                      ? null
-                                      : Text(s.parentName),
-                                  onTap: () => Navigator.pop(c, s))
-                          ]))
+                          Expanded(child:Builder(builder:(context){
+                            final rows=ordered.where((s)=>
+                              '${s.parentName} ${s.name} ${s.id}'.toLowerCase().contains(query)).toList();
+                            if(rows.isEmpty) return const Center(child:UiText('没有匹配的项目'));
+                            return ListView.builder(
+                              keyboardDismissBehavior:ScrollViewKeyboardDismissBehavior.onDrag,
+                              itemCount:rows.length,itemBuilder:(context,i){
+                                final s=rows[i];
+                                return ListTile(dense:true,
+                                  title:Text(s.name),
+                                  subtitle:s.parentName.isEmpty?null:Text(s.parentName),
+                                  trailing:pins.any(s.matches)?const Icon(Icons.push_pin,size:16):null,
+                                  onTap:()=>Navigator.pop(c,s));
+                              });
+                          }))
                         ]))))));
     if (chosen != null && mounted) {
       setState(() => section = chosen);
-      await prepare();
+      scheduleSave();
     }
   }
 
@@ -2772,7 +3336,7 @@ class _ComposerState extends State<Composer> {
     text.value = TextEditingValue(
         text: text.text.replaceRange(start, end, added),
         selection: TextSelection.collapsed(offset: start + added.length));
-    drafts[keyName] = text.text;
+    saveDraft();
   }
 
   Future<void> imageLink() async {
@@ -2891,43 +3455,89 @@ class _ComposerState extends State<Composer> {
     }
   }
 
-  static final drafts = <String, String>{};
-  static final draftReplyTargets = <String, Post?>{};
   late final TextEditingController text;
   Post? replyTarget;
   ReplyTicket? ticket;
+  DateTime? preparedAt;
   bool preparing = true, sending = false, uncertain = false;
+  bool submitted = false, dirty = false;
+  final bodyFocus = FocusNode();
+  String? accessAction;
+  bool get markdown => widget.creating || widget.forum.discourse;
+  void preview() {
+    saveDraft();
+    Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>DraftPreview(
+      title: widget.creating ? title.text : widget.topic.title,
+      body:text.text,markdown:markdown)));
+  }
   String? error;
-  String get keyName => '${widget.forum.host}/${widget.topic.id}';
+  Timer? draftTimer;
+  late String keyName = '${readerScope(widget.forum)}${widget.topic.id}';
+  String? sectionId;
+  late String initialMention;
+  final store = ReaderStore.instance;
+
+  void scheduleSave() {
+    if (submitted) return;
+    dirty = true;
+    draftTimer?.cancel();
+    draftTimer = Timer(const Duration(milliseconds: 400), saveDraft);
+  }
+
+  void saveDraft() {
+    draftTimer?.cancel();
+    if (!dirty || submitted) return;
+    dirty = false;
+    final target = replyTarget;
+    final empty = (text.text.trim().isEmpty || text.text == initialMention)
+        && title.text.isEmpty && tags.text.isEmpty;
+    store.draft(keyName, empty ? null : {
+      'topic':widget.topic.title, 'id':widget.topic.id,
+      'title':title.text, 'body':text.text, 'tags':tags.text,
+      if(uncertain) 'uncertain':error,
+      'section':section?.id ?? sectionId, 'time':DateTime.now().millisecondsSinceEpoch,
+      if(target != null) 'target':[target.id,target.number,target.author, target.html.length > 2048
+          ? String.fromCharCodes(target.html.runes.take(1600)) : target.html],
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) saveDraft();
+  }
+
   @override
   void initState() {
     super.initState();
-    replyTarget = widget.quote ?? draftReplyTargets[keyName];
-    text = TextEditingController(
-        text: drafts[keyName] ??
-            (widget.quote != null && !widget.forum.discourse
-                ? '@${widget.quote!.author} '
-                : ''));
+    WidgetsBinding.instance.addObserver(this);
+    final draft = store.drafts[keyName];
+    final saved = draft?['target'];
+    replyTarget = saved is List && saved.length == 4
+        ? Post(saved[0],saved[1],saved[2],saved[3]) : (draft == null ? widget.quote : null);
+    initialMention = replyTarget != null && !widget.forum.discourse
+        ? '@${replyTarget!.author} ' : '';
+    text = TextEditingController(text: draft?['body'] ?? initialMention);
     if (widget.creating) {
-      title.text = drafts['$keyName/title'] ?? '';
-      tags.text = drafts['$keyName/tags'] ?? '';
+      title.text = draft?['title'] ?? '';
+      tags.text = draft?['tags'] ?? '';
+      sectionId = draft?['section'];
     }
-    prepare();
+    for (final field in [text,title,tags]) {field.addListener(scheduleSave);}
+    if(draft?['uncertain'] is String){
+      preparing=false;
+      uncertain=true;
+      error=draft!['uncertain'];
+    } else {
+      prepare();
+    }
   }
 
   @override
   void dispose() {
-    if (text.text.isNotEmpty) {
-      drafts[keyName] = text.text;
-      draftReplyTargets[keyName] = replyTarget;
-    } else {
-      drafts.remove(keyName);
-      draftReplyTargets.remove(keyName);
-    }
-    if (widget.creating) {
-      drafts['$keyName/title'] = title.text;
-      drafts['$keyName/tags'] = tags.text;
-    }
+    WidgetsBinding.instance.removeObserver(this);
+    saveDraft();
+    draftTimer?.cancel();
+    bodyFocus.dispose();
     title.dispose();
     tags.dispose();
     text.dispose();
@@ -2935,31 +3545,55 @@ class _ComposerState extends State<Composer> {
   }
 
   Future<void> prepare() async {
+    accessAction=null;
+    if(keyName!='${readerScope(widget.forum)}${widget.topic.id}'){
+      setState(() {ticket=null; preparing=false;error='账号已变更，请重新打开编辑器';});
+      return;
+    }
     setState(() {
       preparing = true;
+      ticket = null;
       error = null;
     });
     try {
       final ReplyTicket result;
       if (widget.creating) {
         final publisher = TopicPublisher(widget.forum);
-        final form = await publisher.prepare(section);
-        sections = await publisher.sections();
+        if (sections.isEmpty) sections = await publisher.sections();
         if (sections.isEmpty) throw const ForumError('当前账号没有可发帖的分类');
-        result = ReplyTicket(form.token);
+        section ??= sections.where((s) => s.id == sectionId).firstOrNull;
+        // Obtain the one-time form only after publication is confirmed.
+        result = const ReplyTicket('');
       } else {
         result = await widget.forum.prepareReply(widget.topic.id);
       }
-      if (mounted) setState(() => ticket = result);
+      if (mounted) setState(() {ticket = result; preparedAt = DateTime.now();});
     } catch (e) {
-      if (mounted) setState(() => error = e.toString());
+      if (mounted) setState(() {
+        error = e.toString();
+        accessAction = ForumError.actionFor(e);
+      });
     } finally {
       if (mounted) setState(() => preparing = false);
     }
   }
 
+  Future<void> clearSubmitted() async {
+    submitted = true;
+    draftTimer?.cancel();
+    store.draft(keyName, null);
+    store.forgetTopic(keyName);
+    await store.flushed;
+  }
+
   Future<void> send() async {
-    if (sending || uploading || uncertain || text.text.trim().isEmpty) return;
+    if (sending || uploading || uncertain || preparing) return;
+    accessAction = null;
+    if (text.text.trim().isEmpty || (initialMention.isNotEmpty && text.text.trim()==initialMention.trim())) {
+      setState(()=>error='请填写正文');
+      bodyFocus.requestFocus();
+      return;
+    }
     if (widget.creating && (title.text.trim().isEmpty || section == null)) {
       setState(() => error = '请填写标题并选择${widget.forum.discourse ? '分类' : '节点'}');
       return;
@@ -2979,6 +3613,11 @@ class _ComposerState extends State<Composer> {
                       child: const UiText('发布'))
                 ]));
     if (accepted != true || !mounted) return;
+    if (keyName != '${readerScope(widget.forum)}${widget.topic.id}') {
+      setState(() => error = '账号已变更，请重新打开编辑器');
+      return;
+    }
+    saveDraft();
     setState(() {
       sending = true;
       error = null;
@@ -2992,10 +3631,7 @@ class _ComposerState extends State<Composer> {
                 .where((s) => s.isNotEmpty)
                 .toSet()
                 .toList());
-        drafts.remove(keyName);
-        text.clear();
-        title.clear();
-        tags.clear();
+        await clearSubmitted();
         if (mounted) {
           if (result == null)
             ScaffoldMessenger.of(context).showSnackBar(
@@ -3004,19 +3640,28 @@ class _ComposerState extends State<Composer> {
         }
         return;
       }
-      final fresh = await widget.forum.prepareReply(widget.topic.id);
+      final fresh = ticket != null && preparedAt != null &&
+          DateTime.now().difference(preparedAt!) < const Duration(minutes: 2)
+          ? ticket! : await widget.forum.prepareReply(widget.topic.id);
+      if (keyName != '${readerScope(widget.forum)}${widget.topic.id}') {
+        throw const ForumError('账号已变更，请重新打开编辑器');
+      }
+      ticket = null;
       await widget.forum.submit(widget.topic.id, text.text, fresh,
           replyTo:
               widget.forum.discourse ? replyTarget?.number : replyTarget?.id);
-      drafts.remove(keyName);
-      draftReplyTargets.remove(keyName);
-      text.clear();
+      await clearSubmitted();
       if (mounted) Navigator.pop(context, true);
     } catch (e) {
       if (mounted)
         setState(() {
           error = e.toString();
-          uncertain = error!.contains('未确认');
+          uncertain = e is ForumError && e.uncertain;
+          if (uncertain) {
+            dirty=true;
+            saveDraft();
+          }
+          accessAction = ForumError.actionFor(e);
         });
     } finally {
       if (mounted) setState(() => sending = false);
@@ -3031,6 +3676,8 @@ class _ComposerState extends State<Composer> {
               title:
                   UiText(widget.creating ? '${widget.forum.name} · 发帖' : '写回复'),
               actions: [
+                IconButton(tooltip:uiTr(context,'预览'),icon:const Icon(Icons.visibility_outlined),
+                    onPressed: sending || uploading ? null : preview),
                 TextButton(
                     onPressed: ticket != null &&
                             !preparing &&
@@ -3043,34 +3690,35 @@ class _ComposerState extends State<Composer> {
               ]),
           body: SafeArea(
               child: Padding(
-                  padding: const EdgeInsets.all(20),
-                  child: Column(
+                  padding: const EdgeInsets.fromLTRB(14,4,14,2),
+                  child: LayoutBuilder(builder:(context,bounds)=>Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
+                        ConstrainedBox(constraints:BoxConstraints(maxHeight:(bounds.maxHeight-55).clamp(0.0,bounds.maxHeight*.56)),
+                          child:SingleChildScrollView(child:Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
                         if (widget.creating) ...[
                           TextField(
                               controller: title,
+                              textInputAction:TextInputAction.next,
+                              style:Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight:FontWeight.w600),
                               enabled: !sending && !uploading,
                               maxLines: 2,
                               minLines: 1,
                               decoration: InputDecoration(
                                   hintText: uiTr(context, '标题'),
                                   border: InputBorder.none)),
-                          TextButton.icon(
-                              onPressed: preparing || sending || uploading
-                                  ? null
-                                  : pickSection,
-                              icon: const Icon(Icons.folder_outlined, size: 18),
-                              label: UiText(section?.name ??
-                                  (widget.forum.discourse ? '选择分类' : '选择节点'))),
-                          if (widget.forum.discourse)
-                            TextField(
-                                controller: tags,
-                                enabled: !sending && !uploading,
-                                decoration: InputDecoration(
-                                    isDense: true,
-                                    hintText: uiTr(context, '标签（逗号分隔，部分分类必填）'),
-                                    border: InputBorder.none)),
+                          Row(children:[
+                            Flexible(flex:widget.forum.discourse?4:1,
+                              child:TextButton.icon(
+                                onPressed: preparing || sending || uploading ? null : pickSection,
+                                icon:const Icon(Icons.folder_outlined,size:18),
+                                label:UiText(section?.name ?? (widget.forum.discourse?'选择分类':'选择节点'),
+                                  overflow:TextOverflow.ellipsis,maxLines:1))),
+                            if(widget.forum.discourse) Expanded(flex:5,child:TextField(
+                                controller:tags, enabled:!sending && !uploading,
+                                decoration:InputDecoration(isDense:true,
+                                  hintText:uiTr(context,'标签（逗号分隔）'),border:InputBorder.none))),
+                          ]),
                           const Divider(height: 8),
                         ],
                         if (!widget.creating && replyTarget != null)
@@ -3113,43 +3761,48 @@ class _ComposerState extends State<Composer> {
                                 tooltip: uiTr(context, '取消回复目标'),
                                 onPressed: sending || uploading
                                     ? null
-                                    : () => setState(() => replyTarget = null),
+                                    : () {
+                                        setState(() => replyTarget = null);
+                                        scheduleSave();
+                                      },
                                 icon: const Icon(Icons.close, size: 18),
                               ),
                             ]),
                           ),
                         if (!widget.creating && replyTarget == null)
-                          ExpansionTile(
-                              dense: true,
-                              tilePadding: EdgeInsets.zero,
-                              title: UiText('查看回复主题',
-                                  style: const TextStyle(fontSize: 12)),
-                              children: [
-                                Text(widget.topic.title,
-                                    style: const TextStyle(fontSize: 13))
-                              ]),
-                        if (preparing) const LinearProgressIndicator(),
-                        if (error != null)
-                          Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 10),
-                              child: Column(children: [
-                                UiText(error!),
-                                if (!uncertain)
-                                  Wrap(children: [
-                                    TextButton(
-                                        onPressed: preparing ? null : prepare,
-                                        child: const UiText('重试')),
-                                    TextButton(
-                                        onPressed: () async {
-                                          await authenticate(
-                                              context, widget.forum);
-                                          if (mounted) prepare();
-                                        },
-                                        child: const UiText('登录 / 验证'))
-                                  ])
-                              ])),
+                          Padding(padding: const EdgeInsets.only(bottom:6),
+                              child:Text(widget.topic.title, maxLines:2,overflow:TextOverflow.ellipsis,
+                                  style:Theme.of(context).textTheme.bodySmall)),
+                        if (preparing || (sending && !submitted)) const LinearProgressIndicator(minHeight:2),
+                        ListenableBuilder(listenable: store, builder: (_, __) => store.writeError
+                            ? const UiText('草稿保存失败，请先复制内容')
+                            : const SizedBox.shrink()),
+                        if (error != null) ...[
+                          UiText(error!,style:TextStyle(color:Theme.of(context).colorScheme.error,fontSize:13)),
+                          if(uncertain) TextButton(onPressed:() {
+                            setState(()=>uncertain=false);
+                            dirty=true;
+                            saveDraft();
+                            prepare();
+                          },child:const UiText('已核对，继续编辑'))
+                          else if (ticket==null || accessAction!=null)
+                            Wrap(children:[
+                              if(!uncertain) TextButton(onPressed:preparing?null:prepare,child:const UiText('重试')),
+                              if(accessAction!=null) TextButton(onPressed:()async{
+                                if(await authenticate(context,widget.forum) && mounted) prepare();
+                              },child:UiText(accessAction!)),
+                            ]),
+                        ],
+                        if (uploadError != null) UiText(uploadError!,
+                            style: TextStyle(fontSize:12,color:Theme.of(context).colorScheme.error)),
+                        if (uploading) ...[
+                          const LinearProgressIndicator(minHeight:2),
+                          UiText(uploadStage,style: const TextStyle(fontSize:12)),
+                        ],
+                        ]))),
                         Expanded(
                             child: TextField(
+                                focusNode:bodyFocus,
                                 controller: text,
                                 enabled: !sending && !uploading,
                                 expands: true,
@@ -3163,44 +3816,18 @@ class _ComposerState extends State<Composer> {
                                             ? '正文（支持 Markdown）…'
                                             : '写下你的回复…'),
                                     border: InputBorder.none))),
-                        if (uploading) const LinearProgressIndicator(),
-                        if (uploadError != null)
-                          UiText(uploadError!,
-                              style: TextStyle(
-                                  fontSize: 12,
-                                  color: Theme.of(context).colorScheme.error)),
-                        Row(children: [
-                          TextButton.icon(
-                              onPressed:
-                                  sending || uploading ? null : uploadImage,
-                              icon: const Icon(
-                                  Icons.add_photo_alternate_outlined,
-                                  size: 20),
-                              label: UiText(uploading ? '处理中…' : '上传图片')),
-                          TextButton.icon(
-                              onPressed:
-                                  sending || uploading ? null : imageLink,
-                              icon: const Icon(Icons.link, size: 20),
-                              label: const UiText('图片链接'))
-                        ]),
-                        if (uploading) ...[
-                          const LinearProgressIndicator(),
-                          Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 6),
-                              child: Text(uploadStage,
-                                  style: const TextStyle(fontSize: 12))),
-                        ],
-                        const UiText('发送前会再次确认；失败时保留编辑内容。',
-                            style: TextStyle(fontSize: 12)),
-                      ])))));
+                        EditorTools(controller:text,focus:bodyFocus,markdown:markdown,
+                            enabled:!sending && !uploading,upload:uploadImage,imageLink:imageLink),
+                      ]))))));
 }
 
 class Problem extends StatelessWidget {
   final String message;
+  final String loginLabel;
   final VoidCallback retry, login;
   final bool needsLogin;
   const Problem(this.message, this.retry, this.login,
-      {this.needsLogin = false, super.key});
+      {this.needsLogin = false, this.loginLabel='登录 / 验证', super.key});
   @override
   Widget build(BuildContext context) => Center(
       child: Padding(
@@ -3213,7 +3840,7 @@ class Problem extends StatelessWidget {
             Wrap(spacing: 8, children: [
               OutlinedButton(onPressed: retry, child: const UiText('重试')),
               if (needsLogin)
-                FilledButton(onPressed: login, child: const UiText('登录 / 验证'))
+                FilledButton(onPressed: login, child: UiText(loginLabel))
             ])
           ])));
 }

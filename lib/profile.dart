@@ -29,7 +29,7 @@ class ProfileService {
   Future<MemberProfile> member(String username) async {
     if (forum.discourse) {
       final r = await forum.get('/u/${Uri.encodeComponent(username)}.json');
-      if ([403, 404].contains(r.status))
+      if ([403, 404].contains(r.status) && !Session.requiresVerification(r) && !Session.requiresLogin(r))
         throw const ForumError('用户不存在，或资料设置为不可见');
       final u = decodeResponse(r)['user'];
       return MemberProfile(u['username'] as String,

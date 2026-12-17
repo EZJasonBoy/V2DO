@@ -72,9 +72,7 @@ class SocialService {
         'a[href^="/favorite/topic/$topicId"],a[href^="/unfavorite/topic/$topicId"]');
     final area =
         doc.querySelector(original ? '#topic_thank' : '#thank_area_$postId');
-    final thanked = area?.classes.contains('thanked') == true ||
-        area?.querySelector('.topic_thanked') != null ||
-        (area?.text.contains('感谢已发送') ?? false);
+    final thanked = v2Thanked(area);
     final nonce = RegExp(r'''(?:var|let|const)\s+once\s*=\s*["']?(\d+)''')
             .firstMatch(body)
             ?.group(1) ??

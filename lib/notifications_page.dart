@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'ui_text.dart';
 import 'package:flutter/material.dart';
 import 'forum.dart';
 import 'notifications.dart';
+import 'session.dart';
+import 'reading_position.dart';
 import 'main.dart'
     show UserAvatar, TimeLabel, ForumIcon, TopicPage, authenticate;
 
@@ -18,6 +21,9 @@ class _NotificationsPageState extends State<NotificationsPage> {
   bool busy = false, hasMore = true;
   int page = 0;
   String? error;
+  String? nextPath;
+  bool retryReset = true;
+  String? accessAction;
   late final int initialUnread =
       UnreadMessages.counts[widget.forum.discourse ? 1 : 0].value ?? 0;
   @override
@@ -31,11 +37,13 @@ class _NotificationsPageState extends State<NotificationsPage> {
     setState(() {
       busy = true;
       error = null;
+      retryReset = reset;
+      accessAction = null;
     });
     try {
       final next = reset ? 0 : page + 1;
       final result = await NoticeService(widget.forum)
-          .list(page: next, initialUnread: initialUnread);
+          .list(page: next, initialUnread: initialUnread, nextPath: reset ? null : nextPath);
       if (!mounted) return;
       setState(() {
         if (reset) rows.clear();
@@ -43,10 +51,14 @@ class _NotificationsPageState extends State<NotificationsPage> {
         rows.addAll(result.items.where((r) => !ids.contains(r.id)));
         page = next;
         hasMore = result.hasMore;
+        nextPath = result.nextPath;
       });
-      await UnreadMessages.refresh(widget.forum);
+      if (reset) unawaited(UnreadMessages.refresh(widget.forum));
     } catch (e) {
-      if (mounted) setState(() => error = e.toString());
+      if (mounted) setState(() {
+        error = e.toString();
+        accessAction = ForumError.actionFor(e);
+      });
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -72,6 +84,10 @@ class _NotificationsPageState extends State<NotificationsPage> {
           MaterialPageRoute<void>(
               builder: (_) => TopicPage(
                   widget.forum, Topic(n.topicId!, n.title),
+                  fromNotice: true,
+                  target: n.postNumber > 0 || n.postId > 0
+                      ? ReadingPosition(postId: n.postId, number: n.postNumber, page: n.sourcePage)
+                      : null,
                   onLoaded: () => opened = true)));
     }
     if (!mounted || !opened) return;
@@ -118,14 +134,14 @@ class _NotificationsPageState extends State<NotificationsPage> {
                 UiText(error!),
                 Wrap(children: [
                   TextButton(
-                      onPressed: () => load(reset: rows.isEmpty),
+                      onPressed: () => load(reset: retryReset),
                       child: const UiText('重试')),
-                  TextButton(
+                  if (accessAction != null) TextButton(
                       onPressed: () async {
-                        await authenticate(context, widget.forum);
-                        load(reset: true);
+                        if(!await authenticate(context, widget.forum)) return;
+                        if (mounted) load(reset: true);
                       },
-                      child: const UiText('登录 / 验证'))
+                      child: UiText(accessAction!))
                 ])
               ])),
         Expanded(

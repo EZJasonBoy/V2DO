@@ -1,4 +1,5 @@
 import 'ui_text.dart';
+import 'session.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -15,7 +16,8 @@ Future<bool> openExternal(Uri uri) async {
 class SiteView extends StatefulWidget {
   final Uri initialUrl;
   final bool imgurLogin;
-  const SiteView(this.initialUrl, {super.key, this.imgurLogin = false});
+  final ValueChanged<WebViewController>? onController;
+  const SiteView(this.initialUrl, {super.key, this.imgurLogin = false, this.onController});
   @override
   State<SiteView> createState() => _SiteViewState();
 }
@@ -35,6 +37,9 @@ class _SiteViewState extends State<SiteView> {
           if (mounted) setState(() => progress = value);
         },
         onPageStarted: (_) {
+          if (widget.initialUrl.toString() == 'https://linux.do/login') {
+            Session.loginEvent('webPage', 'begin', web: true);
+          }
           if (mounted) setState(() => error = null);
         },
         onUrlChange: (change) {
@@ -43,8 +48,12 @@ class _SiteViewState extends State<SiteView> {
             setState(() => currentUrl = uri);
         },
         onWebResourceError: (failure) {
-          if (mounted && failure.isForMainFrame == true)
+          if (mounted && failure.isForMainFrame == true) {
+            if (widget.initialUrl.toString() == 'https://linux.do/login') {
+              Session.loginEvent('webPage', 'network', web: true);
+            }
             setState(() => error = '网页加载失败，请重试或用浏览器打开');
+          }
         },
         onNavigationRequest: (request) {
           final uri = Uri.tryParse(request.url);
@@ -60,6 +69,7 @@ class _SiteViewState extends State<SiteView> {
         },
       ))
       ..loadRequest(widget.initialUrl);
+    widget.onController?.call(controller);
   }
 
   @override

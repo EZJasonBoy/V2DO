@@ -22,6 +22,6 @@ flutter pub get
 if ($LASTEXITCODE -ne 0) { throw 'Dependency download failed' }
 flutter analyze lib
 if ($LASTEXITCODE -ne 0) { throw 'Analysis failed' }
-flutter build apk "--$Mode"
+flutter build apk "--$Mode" --dart-define=GITHUB_REPOSITORY=wshhfy/V2DO
 if ($LASTEXITCODE -ne 0) { throw 'APK build failed' }
-Copy-Item "build\app\outputs\flutter-apk\app-$Mode.apk" "EXDO-$Mode.apk" -Force
+Copy-Item "build\app\outputs\flutter-apk\app-$Mode.apk" "V2DO-$Mode.apk" -Force

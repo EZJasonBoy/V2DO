@@ -1,10 +1,5 @@
 package main
 
-/*
-#include <stdlib.h>
-*/
-import "C"
-
 import (
 	"context"
 	"crypto/tls"
@@ -16,28 +11,41 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type request struct {
-	URL     string            `json:"url"`
-	Method  string            `json:"method"`
-	Headers map[string]string `json:"headers"`
-	Body    string            `json:"body"`
+	Network    int64             `json:"network"`
+	Diagnostic bool              `json:"diagnostic"`
+	URL        string            `json:"url"`
+	Method     string            `json:"method"`
+	Headers    map[string]string `json:"headers"`
+	Body       string            `json:"body"`
 }
 type response struct {
-	Status   int      `json:"status"`
-	Body     string   `json:"body"`
-	Location string   `json:"location"`
-	Cookies  []string `json:"cookies"`
-	Error    string   `json:"error"`
-	ECH      bool     `json:"ech"`
+	ConfigMs   int64    `json:"configMs,omitempty"`
+	ConnectMs  int64    `json:"connectMs,omitempty"`
+	Reused     bool     `json:"reused,omitempty"`
+	BeforeSend bool     `json:"beforeSend,omitempty"`
+	Protocol   string   `json:"protocol,omitempty"`
+	Atlas      bool     `json:"atlas,omitempty"`
+	Stage      string   `json:"stage,omitempty"`
+	Status     int      `json:"status"`
+	Body       string   `json:"body"`
+	Location   string   `json:"location"`
+	RetryAfter string   `json:"retryAfter,omitempty"`
+	Cookies    []string `json:"cookies"`
+	Error      string   `json:"error"`
+	ECH        bool     `json:"ech"`
 }
 type answer struct {
+	TTL  int    `json:"TTL"`
 	Type int    `json:"type"`
 	Data string `json:"data"`
 }
@@ -46,15 +54,13 @@ type dnsResponse struct {
 	Answer []answer `json:"Answer"`
 }
 type config struct {
+	atlas     bool
 	ech       []byte
 	ips       []string
 	expiry    time.Time
 	preferred string
 }
 
-var mu sync.Mutex
-var cache = map[string]*config{}
-var dnsLocks = map[string]*sync.Mutex{"www.v2ex.com": {}, "linux.do": {}}
 var once sync.Once
 var roots *x509.CertPool
 var rootErr error
@@ -139,9 +145,9 @@ func lookupOne(ctx context.Context, base, host, kind string, pool *x509.CertPool
 	}
 	return nil, errors.New("secure DNS returned no usable records")
 }
-func lookup(host, kind string, pool *x509.CertPool) ([]answer, error) {
+func lookup(parent context.Context, host, kind string, pool *x509.CertPool) ([]answer, error) {
 	providers := []string{"https://dns.google/resolve", "https://cloudflare-dns.com/dns-query", "https://dns.alidns.com/resolve"}
-	ctx, cancel := context.WithTimeout(context.Background(), 14*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 14*time.Second)
 	defer cancel()
 	type dnsResult struct {
 		answers []answer
@@ -166,18 +172,40 @@ func lookup(host, kind string, pool *x509.CertPool) ([]answer, error) {
 	return nil, last
 }
 
-func getConfig(host string, pool *x509.CertPool) (*config, error) {
-	dnsLocks[host].Lock()
-	defer dnsLocks[host].Unlock()
-	mu.Lock()
-	item := cache[host]
-	if item != nil && time.Now().Before(item.expiry) {
-		out := *item
-		mu.Unlock()
-		return &out, nil
-	}
-	mu.Unlock()
-	https, err := lookup(host, "HTTPS", pool)
+func (p *networkPool) getConfig(ctx context.Context, host string, pool *x509.CertPool, atlasOnly bool) (*config, error) {
+	started := time.Now()
+	defer func() {
+		if t, _ := ctx.Value(timingKey{}).(*dialTiming); t != nil {
+			t.configMs.Add(time.Since(started).Milliseconds())
+		}
+	}()
+	return p.resolve(ctx, queryKey{host, atlasOnly}, func() (*config, error) {
+		var item *config
+		var err error
+		if !atlasOnly {
+			dnsCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+			item, err = dnsConfig(dnsCtx, host, pool)
+			cancel()
+		}
+		if (err != nil || atlasOnly) && host == "linux.do" {
+			item, err = atlasConfig(ctx, pool)
+		}
+		return item, err
+	})
+}
+
+func dnsConfig(ctx context.Context, host string, pool *x509.CertPool) (*config, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var a []answer
+	var addressErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a, addressErr = lookup(ctx, host, "A", pool)
+	}()
+	ttl := 600
+	https, err := lookup(ctx, host, "HTTPS", pool)
 	if err != nil {
 		return nil, fmt.Errorf("HTTPS DNS: %w", err)
 	}
@@ -188,8 +216,10 @@ func getConfig(host string, pool *x509.CertPool) (*config, error) {
 		}
 		for _, part := range strings.Fields(r.Data) {
 			if strings.HasPrefix(part, "ech=") {
-				ech, err = base64.StdEncoding.DecodeString(strings.Trim(strings.TrimPrefix(part, "ech="), "\""))
-				if err == nil && len(ech) > 0 {
+				decoded, err := base64.StdEncoding.DecodeString(strings.Trim(strings.TrimPrefix(part, "ech="), "\""))
+				if err == nil && len(decoded) > 0 {
+					ech = decoded
+					ttl = min(ttl, r.TTL)
 					break
 				}
 			}
@@ -201,14 +231,15 @@ func getConfig(host string, pool *x509.CertPool) (*config, error) {
 	if len(ech) == 0 {
 		return nil, errors.New("ECH configuration unavailable")
 	}
-	a, err := lookup(host, "A", pool)
-	if err != nil {
-		return nil, fmt.Errorf("A DNS: %w", err)
+	<-done
+	if addressErr != nil {
+		return nil, fmt.Errorf("A DNS: %w", addressErr)
 	}
 	var ips []string
 	for _, r := range a {
 		ip := net.ParseIP(r.Data)
 		if r.Type == 1 && ip != nil && ip.To4() != nil && isCloudflare(ip) {
+			ttl = min(ttl, r.TTL)
 			ips = append(ips, ip.String())
 			if len(ips) == 4 {
 				break
@@ -218,60 +249,95 @@ func getConfig(host string, pool *x509.CertPool) (*config, error) {
 	if len(ips) == 0 {
 		return nil, errors.New("no public addresses")
 	}
-	item = &config{ech: ech, ips: ips, expiry: time.Now().Add(5 * time.Minute)}
-	mu.Lock()
-	cache[host] = item
-	out := *item
-	mu.Unlock()
-	return &out, nil
+	return &config{ech: ech, ips: ips, expiry: time.Now().Add(time.Duration(max(0, ttl)) * time.Second)}, nil
 }
 
 func connect(ctx context.Context, host, ip string, cfg *config, pool *x509.CertPool) (*tls.Conn, error) {
-	dialer := &net.Dialer{Timeout: 8 * time.Second}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	dialer := &net.Dialer{}
 	raw, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip, "443"))
 	if err != nil {
-		return nil, err
+		return nil, &stageError{"tcp", err}
 	}
-	conn := tls.Client(raw, &tls.Config{ServerName: host, RootCAs: pool, MinVersion: tls.VersionTLS13, EncryptedClientHelloConfigList: cfg.ech})
+	conn := tls.Client(raw, &tls.Config{ServerName: host, RootCAs: pool, MinVersion: tls.VersionTLS13, NextProtos: []string{"h2", "http/1.1"}, EncryptedClientHelloConfigList: cfg.ech})
 	if err = conn.HandshakeContext(ctx); err != nil {
 		raw.Close()
-		return nil, err
+		return nil, &stageError{"tls", err}
 	}
 	if !conn.ConnectionState().ECHAccepted {
 		conn.Close()
-		return nil, errors.New("ECH not accepted")
+		return nil, &stageError{"tls", errors.New("ECH not accepted")}
 	}
 	return conn, nil
 }
 
-func dialECH(ctx context.Context, host string) (net.Conn, error) {
+type stageError struct {
+	stage string
+	error
+}
+
+func (e *stageError) Unwrap() error { return e.error }
+
+func (p *networkPool) dialECH(ctx context.Context, host string, usedAtlas *atomic.Bool) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	pool, err := systemRoots()
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := getConfig(host, pool)
+	cfg, err := p.getConfig(ctx, host, pool, false)
 	if err != nil {
-		return nil, err
-	}
-	if cfg.preferred != "" {
-		c, e := connect(ctx, host, cfg.preferred, cfg, pool)
-		if e == nil {
-			return c, nil
+		var stage *stageError
+		if errors.As(err, &stage) {
+			return nil, err
 		}
+		return nil, &stageError{"dns", err}
 	}
+	conn, err := p.race(ctx, host, cfg, pool)
+	if err != nil && host == "linux.do" && !cfg.atlas && ctx.Err() == nil {
+		cfg, err = p.getConfig(ctx, host, pool, true)
+		if err != nil {
+			return nil, &stageError{"atlas", err}
+		}
+		conn, err = p.race(ctx, host, cfg, pool)
+	}
+	if usedAtlas != nil {
+		usedAtlas.Store(cfg.atlas)
+	}
+	return conn, err
+}
+
+func (p *networkPool) race(ctx context.Context, host string, cfg *config, pool *x509.CertPool) (net.Conn, error) {
 	type result struct {
-		conn *tls.Conn
-		ip   string
-		err  error
+		conn      *tls.Conn
+		refreshed []byte
+		ip        string
+		err       error
 	}
-	results := make(chan result, len(cfg.ips))
+	results := make(chan result)
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	for _, ip := range cfg.ips {
 		go func(ip string) {
+			if cfg.preferred != "" && ip != cfg.preferred {
+				select {
+				case <-time.After(250 * time.Millisecond):
+				case <-raceCtx.Done():
+					return
+				}
+			}
 			c, e := connect(raceCtx, host, ip, cfg, pool)
+			var rejected *tls.ECHRejectionError
+			var refreshed []byte
+			if errors.As(e, &rejected) && len(rejected.RetryConfigList) > 0 {
+				fresh := *cfg
+				fresh.ech = rejected.RetryConfigList
+				refreshed = fresh.ech
+				c, e = connect(raceCtx, host, ip, &fresh, pool)
+			}
 			select {
-			case results <- result{c, ip, e}:
+			case results <- result{c, refreshed, ip, e}:
 			case <-raceCtx.Done():
 				if c != nil {
 					c.Close()
@@ -281,39 +347,42 @@ func dialECH(ctx context.Context, host string) (net.Conn, error) {
 	}
 	var lastErr error
 	for range cfg.ips {
-		r := <-results
+		var r result
+		select {
+		case r = <-results:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		if r.err == nil {
-			mu.Lock()
-			if current := cache[host]; current != nil {
+			p.mu.Lock()
+			if current := p.cache[host]; current != nil && current.expiry == cfg.expiry {
+				if len(r.refreshed) > 0 {
+					current.ech = r.refreshed
+				}
 				current.preferred = r.ip
 			}
-			mu.Unlock()
-			cancel()
-			go func() {
-				for range len(cfg.ips) - 1 {
-					select {
-					case other := <-results:
-						if other.conn != nil {
-							other.conn.Close()
-						}
-					case <-time.After(9 * time.Second):
-						return
-					}
-				}
-			}()
+			p.mu.Unlock()
 			return r.conn, nil
 		}
 		lastErr = r.err
 	}
-	mu.Lock()
-	delete(cache, host)
-	mu.Unlock()
+	p.mu.Lock()
+	if current := p.cache[host]; current != nil && current.expiry == cfg.expiry {
+		delete(p.cache, host)
+	}
+	p.mu.Unlock()
 	return nil, fmt.Errorf("all ECH connections failed: %w", lastErr)
 }
 
-func perform(in request) response {
+type timingKey struct{}
+type dialTiming struct {
+	configMs, connectMs atomic.Int64
+	reused              atomic.Bool
+}
+
+func perform(in request) (out response) {
 	fail := func() response {
-		return response{Error: "ECH 连接失败，请检查网络或关闭 ECH 测试开关"}
+		return response{Error: "ECH 连接失败，请检查网络或切换连接模式"}
 	}
 	target, err := url.Parse(in.URL)
 	if err != nil || target.Scheme != "https" || (target.Host != "www.v2ex.com" && target.Host != "linux.do") || target.User != nil {
@@ -336,36 +405,60 @@ func perform(in request) response {
 			req.Header.Set(key, value)
 		}
 	}
-	transport := &http.Transport{DisableKeepAlives: true, DisableCompression: true, ForceAttemptHTTP2: false, DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) { return dialECH(ctx, target.Host) }}
-	defer transport.CloseIdleConnections()
-	timeout := 30 * time.Second
+	timeout := 16 * time.Second
+	if in.Diagnostic {
+		timeout = 16 * time.Second
+	}
 	if in.Method != "GET" {
 		timeout = 130 * time.Second
 	}
+	ctx, cancel := context.WithTimeout(req.Context(), timeout)
+	defer cancel()
+	timing := new(dialTiming)
+	req = req.WithContext(context.WithValue(ctx, timingKey{}, timing))
+	started := time.Now()
+	defer func() {
+		out.ConfigMs = timing.configMs.Load()
+		out.ConnectMs = timing.connectMs.Load()
+		out.Reused = timing.reused.Load()
+	}()
+	p := activePool(in.Network)
+	var usedAtlas, connected atomic.Bool
+	transport := p.transport
+	if in.Diagnostic {
+		// A fresh handshake proves the current route, independent of warm connections.
+		transport = p.newTransport(&usedAtlas)
+		defer transport.CloseIdleConnections()
+	}
+	// DNS and Atlas HTTP calls inherit the trace. Only count the forum's ECH connection.
+	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+		if conn, ok := info.Conn.(*tls.Conn); ok && conn.ConnectionState().ECHAccepted {
+			connected.Store(true)
+			timing.reused.Store(info.Reused)
+			timing.connectMs.Store(time.Since(started).Milliseconds())
+		}
+	}}
+	req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
 	client := &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := client.Do(req)
 	if err != nil {
-		return fail()
+		r := fail()
+		var stage *stageError
+		if errors.As(err, &stage) {
+			r.Stage = stage.stage
+			r.BeforeSend = !connected.Load()
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			r.Stage = "timeout"
+			r.BeforeSend = !connected.Load()
+		}
+		return r
 	}
 	defer res.Body.Close()
 	bytes, err := io.ReadAll(io.LimitReader(res.Body, 48*1024*1024+1))
 	if err != nil || len(bytes) > 48*1024*1024 {
 		return fail()
 	}
-	return response{Status: res.StatusCode, Body: base64.StdEncoding.EncodeToString(bytes), Location: res.Header.Get("Location"), Cookies: res.Header.Values("Set-Cookie"), ECH: true}
+	return response{Protocol: res.Proto, Status: res.StatusCode, Body: base64.StdEncoding.EncodeToString(bytes), Location: res.Header.Get("Location"), RetryAfter: res.Header.Get("Retry-After"), Cookies: res.Header.Values("Set-Cookie"), ECH: true, Atlas: usedAtlas.Load()}
 }
 
-//export PerformRequest
-func PerformRequest(input *C.char) *C.char {
-	var in request
-	if input == nil || json.Unmarshal([]byte(C.GoString(input)), &in) != nil {
-		return C.CString(`{"error":"无效请求"}`)
-	}
-	out := perform(in)
-	data, err := json.Marshal(out)
-	if err != nil {
-		return C.CString(`{"error":"无法处理响应"}`)
-	}
-	return C.CString(string(data))
-}
-func main() { fmt.Sprint("") }
+func main() {}

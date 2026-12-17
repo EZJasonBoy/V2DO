@@ -28,7 +28,8 @@ void main() {
     await tester.tap(find.text('English'));
     await tester.pumpAndSettle();
     expect(find.text('Settings'), findsOneWidget);
-    expect(find.text('ECH connection'), findsOneWidget);
+    expect(find.text('System network'), findsNWidgets(2));
+    expect(find.text('Test ECH connection'), findsOneWidget);
     await tester.pumpWidget(const MaterialApp(
         home: Scaffold(body: Text('应用设置', key: Key('forum-content')))));
     expect(tester.widget<Text>(find.byKey(const Key('forum-content'))).data,

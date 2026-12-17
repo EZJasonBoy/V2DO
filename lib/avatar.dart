@@ -1,21 +1,24 @@
 import 'dart:collection';
+import 'image_store.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
 class AvatarLoader {
   // Full-size previews are not retained in the avatar cache.
-  static Future<Uint8List> image(String url) => _fetch(Uri.parse(url), 0);
+  static Future<Uint8List> image(String url) =>
+      ImageStore.instance.load('${ImageStore.scope()}|$url',()=>_fetch(Uri.parse(url),0));
   static final _cache = LinkedHashMap<String, Future<Uint8List>>();
   static void clear() => _cache.clear();
   static Future<Uint8List> load(String url) {
-    final cached = _cache.remove(url);
+    final key = '${ImageStore.scope()}|$url';
+    final cached = _cache.remove(key);
     if (cached != null) {
-      _cache[url] = cached;
+      _cache[key] = cached;
       return cached;
     }
     if (_cache.length >= 200) _cache.remove(_cache.keys.first);
     // Keep failed futures until evicted so recycled rows don't hammer a broken URL.
-    return _cache[url] = _fetch(Uri.parse(url), 0);
+    return _cache[key] = image(url);
   }
 
   static Future<Uint8List> _fetch(Uri uri, int redirects) async {

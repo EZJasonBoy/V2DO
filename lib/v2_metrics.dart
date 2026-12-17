@@ -1,6 +1,11 @@
 import 'dart:convert';
 import 'package:html/dom.dart';
 
+bool v2Thanked(Element? area) =>
+    area?.classes.contains('thanked') == true ||
+    area?.querySelector('.topic_thanked') != null ||
+    (area?.text.contains('感谢已发送') ?? false);
+
 int v2Thanks(Element root, {bool original = false}) {
   if (original) {
     for (final script

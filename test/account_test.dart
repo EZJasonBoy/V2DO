@@ -7,6 +7,33 @@ import 'package:forum_app/session.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('Confirmed Linux guest clears cached identity after a fresh native check', () async {
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final previous = Accounts.states[1].value;
+    var reads = 0;
+    var recoveries = 0;
+    messenger.setMockMethodCallHandler(Session.channel, (call) async {
+      if (call.method == 'request') {
+        reads++;
+        return {'status': 404, 'body': '{"error_type":"not_found"}'};
+      }
+      if (call.method == 'refreshLinuxSession') {
+        recoveries++;
+        return 'guest';
+      }
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(Session.channel, null);
+      Accounts.states[1].value = previous;
+    });
+    Accounts.states[1].value = const AccountState(account: ForumAccount('owner', ''));
+    await Accounts.refresh(forums.last);
+    expect(reads, 2);
+    expect(recoveries, 1);
+    expect(Accounts.states[1].value.needsLogin, isTrue);
+    expect(Accounts.states[1].value.account, isNull);
+  });
   test('Malformed session payload is not proof of logout', () async {
     for (final bodyText in ['{}', '<html>Temporary error</html>']) {
       final forum = Forum('LINUX DO', 'linux.do', true,
@@ -48,6 +75,89 @@ void main() {
     await Accounts.refresh(guest);
     expect(Accounts.states[1].value.label, '登录 / 验证');
     expect(Accounts.states[1].value.account, isNull);
+  });
+  test(
+    'Transient Linux errors retain the account until explicit expiry',
+    () async {
+      var response = const ForumResponse(403, '<html>Just a moment</html>');
+      final forum = Forum(
+        'LINUX DO',
+        'linux.do',
+        true,
+        transport: (uri, {method = 'GET', headers = const {}, body}) async =>
+            response,
+      );
+      Accounts.states[1].value = const AccountState(
+        account: ForumAccount('owner', ''),
+        verified: true,
+      );
+      for (final code in [403, 404, 401, 429, 502]) {
+        response = ForumResponse(code, '<html>Temporary error</html>');
+        await Accounts.refresh(forum);
+        expect(Accounts.states[1].value.label, 'owner');
+        expect(Accounts.states[1].value.verified, false);
+      }
+      response = const ForumResponse(404, '{"error_type":"not_found"}');
+      for (var i = 0; i < 2; i++) {
+        await Accounts.refresh(forum);
+        expect(Accounts.states[1].value.needsLogin, true);
+        expect(Accounts.states[1].value.account, isNull);
+      }
+      response = const ForumResponse(
+        200,
+        '{"current_user":{"username":"new"}}',
+      );
+      await Accounts.refresh(forum);
+      expect(Accounts.states[1].value.label, 'new');
+      expect(Accounts.states[1].value.verified, true);
+    },
+  );
+
+  test(
+      'V2EX confirms expiry only from trusted navigation and recovers after login',
+      () async {
+    var bodyText =
+        '<div class="tools"><a href="https://example.org/signin">Login</a></div>';
+    final forum = Forum(
+      'V2EX',
+      'www.v2ex.com',
+      false,
+      transport: (uri, {method = 'GET', headers = const {}, body}) async =>
+          ForumResponse(200, bodyText),
+    );
+    Accounts.states[0].value = const AccountState(
+      account: ForumAccount('owner', ''),
+      verified: true,
+    );
+    await Accounts.refresh(forum);
+    expect(Accounts.states[0].value.label, 'owner');
+    bodyText =
+        '<div class="tools"><a href="https://edge.v2ex.com/signin?next=/">登录</a></div>';
+    await Accounts.refresh(forum);
+    expect(Accounts.states[0].value.needsLogin, true);
+    expect(Accounts.states[0].value.account, isNull);
+    bodyText = '<div id="menu-body"><a href="/member/new">new</a></div>';
+    await Accounts.refresh(forum);
+    expect(Accounts.states[0].value.label, 'new');
+    expect(Accounts.states[0].value.verified, true);
+  });
+
+  test('Completing login rechecks after an older account read', () async {
+    final stale = Completer<ForumResponse>();
+    var calls = 0;
+    final forum = Forum('LINUX DO', 'linux.do', true,
+        transport: (uri, {method = 'GET', headers = const {}, body}) async {
+          calls++;
+          if (calls == 1) return stale.future;
+          return const ForumResponse(200, '{"current_user":{"username":"new"}}');
+        });
+    final background = Accounts.refresh(forum);
+    final completed = Accounts.refresh(forum, afterLogin: true);
+    stale.complete(const ForumResponse(200, '{"current_user":null}'));
+    await Future.wait([background, completed]);
+    expect(calls, 2);
+    expect(Accounts.states[1].value.label, 'new');
+    expect(Accounts.states[1].value.verified, true);
   });
   test('Cached identity is display only and omits session secrets', () async {
     final messenger =

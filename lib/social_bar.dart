@@ -7,13 +7,19 @@ class SocialBar extends StatefulWidget {
   final Forum forum;
   final int topicId, postId;
   final bool original;
-  final bool liked;
-  final int likes;
+  final bool liked, bookmarked;
+  final int likes, votes;
+  final Post? source;
+  final VoidCallback? onChanged;
   final int page;
   const SocialBar(this.forum, this.topicId, this.postId,
       {this.original = false,
       this.liked = false,
       this.likes = 0,
+      this.bookmarked = false,
+      this.votes = 0,
+      this.source,
+      this.onChanged,
       this.page = 1,
       super.key});
   @override
@@ -23,19 +29,19 @@ class SocialBar extends StatefulWidget {
 class _SocialBarState extends State<SocialBar> {
   SocialState? value;
   bool busy = false;
+  SocialState get initial => SocialState(liked: widget.liked, likes: widget.likes,
+      bookmarked: widget.bookmarked, votes: widget.votes);
+
   @override
   void initState() {
     super.initState();
-    value = SocialState(liked: widget.liked, likes: widget.likes);
-    if (widget.original) refresh();
+    value = initial;
   }
 
-  Future<void> refresh() async {
-    try {
-      final s = await SocialService(widget.forum, page: widget.page)
-          .state(widget.topicId, widget.postId, original: widget.original);
-      if (mounted) setState(() => value = s);
-    } catch (_) {/* Action reports authentication errors on tap. */}
+  @override
+  void didUpdateWidget(SocialBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.source != widget.source && widget.original) value = initial;
   }
 
   Future<void> act(bool bookmark) async {
@@ -65,7 +71,10 @@ class _SocialBarState extends State<SocialBar> {
               original: widget.original)
           : await service.toggleLike(widget.topicId, widget.postId,
               original: widget.original);
-      if (mounted) setState(() => value = result);
+      if (mounted) {
+        setState(() => value = result);
+        widget.onChanged?.call();
+      }
     } catch (e) {
       if (mounted)
         ScaffoldMessenger.of(context)

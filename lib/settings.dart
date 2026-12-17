@@ -1,4 +1,7 @@
 import 'imgur_session.dart';
+import 'reader_store.dart';
+import 'image_store.dart';
+import 'avatar.dart';
 
 import 'dart:convert';
 
@@ -8,21 +11,65 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
 import 'site_view.dart';
+import 'login_diagnostics.dart';
+import 'session.dart';
+import 'account.dart';
 import 'ui_text.dart';
 
 const appVersion = String.fromEnvironment(
   'V2DO_VERSION_OVERRIDE',
-  defaultValue: '0.20.15',
+  defaultValue: '0.20.16',
 );
 const githubRepository = String.fromEnvironment('GITHUB_REPOSITORY');
+
+enum EchMode {
+  system('系统网络', '使用手机当前的网络设置'),
+  prefer('ECH 优先', 'ECH 连接失败时，可改用系统 HTTPS，域名可能对网络可见'),
+  strict('仅 ECH', '论坛请求必须通过 ECH，连接失败时停止');
+
+  const EchMode(this.label, this.description);
+  final String label, description;
+
+  static EchMode read(Map<String, dynamic> data, String key) =>
+      values.firstWhere((mode) => mode.name == data[key],
+          orElse: () => data['echEnabled'] == true ? strict : system);
+}
 
 class AppPreferences extends ChangeNotifier {
   static final instance = AppPreferences();
   static const channel = MethodChannel('dualforum/session');
   ThemeMode mode = ThemeMode.system;
-  int accent = 0xff27675d;
+  static const plainWhite = 0xffffffff;
+  static const teal = 0xff27675d;
+  int accent = plainWhite;
+  bool get isPlain => accent == plainWhite;
+  ThemeData themeFor(Brightness brightness) {
+    if (!isPlain) {
+      return ThemeData(useMaterial3: true, brightness: brightness,
+          colorSchemeSeed: Color(accent));
+    }
+    final dark = brightness == Brightness.dark;
+    final surface = dark ? const Color(0xff181818) : Colors.white;
+    final scheme = ColorScheme.fromSeed(seedColor: Colors.grey,
+        dynamicSchemeVariant: DynamicSchemeVariant.monochrome,
+        brightness: brightness).copyWith(
+      surface: surface,
+      surfaceContainerLow: surface,
+      primary: dark ? const Color(0xffdddddd) : const Color(0xff373737),
+      onPrimary: dark ? const Color(0xff202020) : Colors.white,
+      primaryContainer: dark ? const Color(0xff343434) : const Color(0xffeeeeee),
+      onPrimaryContainer: dark ? Colors.white : const Color(0xff222222),
+      outlineVariant: dark ? const Color(0xff494949) : const Color(0xffdddddd),
+    );
+    return ThemeData(useMaterial3: true, colorScheme: scheme,
+        scaffoldBackgroundColor: surface,
+        appBarTheme: AppBarTheme(backgroundColor: surface, surfaceTintColor: Colors.transparent),
+        navigationBarTheme: NavigationBarThemeData(backgroundColor: surface,
+            indicatorColor: scheme.primaryContainer),
+        badgeTheme: const BadgeThemeData(backgroundColor: Color(0xffb3261e), textColor: Colors.white));
+  }
   bool autoUpdate = true;
-  bool echEnabled = false;
+  EchMode echV2 = EchMode.system, echLinux = EchMode.system;
   String language = 'zh';
   int startForum = 0;
   int fontSize = 1;
@@ -37,9 +84,12 @@ class AppPreferences extends ChangeNotifier {
         (m) => m.name == data['theme'],
         orElse: () => ThemeMode.system,
       );
-      accent = (data['accent'] as int? ?? accent) & 0xffffffff;
+      final saved = (data['accent'] as int? ?? plainWhite) & 0xffffffff;
+      // Older versions also saved their default teal when changing unrelated settings.
+      accent = saved == teal && data['accentChosen'] != true ? plainWhite : saved;
       autoUpdate = data['autoUpdate'] as bool? ?? true;
-      echEnabled = data['echEnabled'] as bool? ?? false;
+      echV2 = EchMode.read(data, 'echV2');
+      echLinux = EchMode.read(data, 'echLinux');
       language = data['language'] == 'en' ? 'en' : 'zh';
       UiLanguage.current = language;
       startForum = data['startForum'] == 1 ? 1 : 0;
@@ -58,8 +108,10 @@ class AppPreferences extends ChangeNotifier {
     await channel.invokeMethod<void>('setPreferences', {
       'theme': mode.name,
       'accent': accent,
+      'accentChosen': true,
       'autoUpdate': autoUpdate,
-      'echEnabled': echEnabled,
+      'echV2': echV2.name,
+      'echLinux': echLinux.name,
       'language': language,
       'startForum': startForum,
       'fontSize': fontSize,
@@ -305,27 +357,89 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
+  int checkGeneration=0;
+  @override
+  void initState() {
+    super.initState();
+    Session.networkEpoch.addListener(resetEch);
+  }
+  void resetEch(){
+    checkGeneration++;
+    setState((){
+      echResult.clear();
+      checkingEch=false;
+      echCheckedAt=null;
+    });
+  }
+  @override
+  void dispose(){
+    Session.networkEpoch.removeListener(resetEch);
+    super.dispose();
+  }
   bool checkingEch = false;
-  Map<String, dynamic>? echResult;
+  final echResult = <String, Map<Object?, Object?>>{};
   DateTime? echCheckedAt;
+  static const hosts = {'www.v2ex.com': 'V2EX', 'linux.do': 'LINUX DO'};
+  static const statusLabels = {
+    'dns': '安全 DNS 查询失败',
+    'atlas': '备用路由不可用',
+    'tcp': 'TCP 连接失败',
+    'tls': 'ECH 握手失败',
+    'timeout': '检测超时',
+    'trace': '未确认加密握手',
+    'challenge': '需要网站验证',
+    'invalid': '未识别到帖子列表',
+    'ok': '通过',
+  };
+
+  String describe(Object? result) {
+    if (result == null) return uiTr(context, '未检测');
+    if (result is String && result.startsWith('HTTP ')) return result;
+    return uiTr(context, statusLabels[result] ?? '连接失败');
+  }
 
   Future<void> checkEch() async {
     if (checkingEch) return;
-    setState(() => checkingEch = true);
-    Map<String, dynamic>? result;
-    try {
-      result = await AppPreferences.channel
-          .invokeMapMethod<String, dynamic>('echCheck')
-          .timeout(const Duration(seconds: 90));
-    } catch (_) {
-      result = null;
-    }
-    if (!mounted) return;
+    final token=++checkGeneration;
     setState(() {
-      echResult = result ?? {'www.v2ex.com': false, 'linux.do': false};
+      checkingEch = true;
+      echCheckedAt = null;
+      echResult.clear();
+    });
+    await Future.wait(hosts.keys.map((host) async {
+      Map<Object?, Object?> result;
+      try {
+        final report = await AppPreferences.channel.invokeMapMethod<Object?, Object?>(
+            'echCheckHost', {'host': host}).timeout(const Duration(seconds: 35),
+            onTimeout: () => {'trace': 'timeout'});
+        result = report ?? {'trace': 'failed'};
+      } catch (_) {
+        result = {'trace': 'failed'};
+      }
+      if (mounted && token==checkGeneration) setState(() => echResult[host] = result);
+    }));
+    if (!mounted || token!=checkGeneration) return;
+    setState(() {
       echCheckedAt = DateTime.now();
       checkingEch = false;
     });
+  }
+
+  Widget accessSummary(String host) {
+    final index=host=='linux.do'?1:0;
+    return ValueListenableBuilder<int>(
+      valueListenable:Session.networkEpoch,
+      builder:(context,_,__)=>ValueListenableBuilder<AccountState>(
+        valueListenable:Accounts.states[index],
+        builder:(context,account,_) {
+          final feed=Session.feedResults[host];
+          final state=account.loading?'检查中…':!account.verified?'暂未确认':account.account!=null?'已登录':'未登录';
+          return Text([
+            '${uiTr(context,"账号")} · ${uiTr(context,state)}',
+            '${uiTr(context,"应用列表")} · ${feed==null?uiTr(context,"暂无记录"):uiTr(context,feed.status)}',
+            if(feed!=null) TimeOfDay.fromDateTime(feed.time).format(context),
+          ].join('  '),style:Theme.of(context).textTheme.bodySmall);
+        }));
   }
 
   void showEchDetails() {
@@ -334,105 +448,109 @@ class _SettingsPageState extends State<SettingsPage> {
       builder: (c) => AlertDialog(
         title: const UiText('检测详情'),
         content: SingleChildScrollView(
-          child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const UiText('检测地址'),
-                const SizedBox(height: 6),
-                const SelectableText(
-                    'https://www.v2ex.com/cdn-cgi/trace\nhttps://linux.do/cdn-cgi/trace'),
-                const SizedBox(height: 12),
-                const UiText(
-                    '安全 DNS：Google、Cloudflare、阿里。查询论坛域名的 HTTPS 和 A 记录，尝试通过 ECH 连接。'),
-                const SizedBox(height: 12),
-                const UiText(
-                    '成功条件：加密握手成功，诊断地址返回 HTTP 200 和 sni=encrypted。检测不使用论坛账号。'),
-                const SizedBox(height: 12),
-                const UiText('检测成功不代表所有页面均可访问；登录验证网页使用原有网络连接。'),
-              ]),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            for (final host in hosts.keys) ...[
+              Text(hosts[host]!, style: Theme.of(c).textTheme.titleSmall),
+              if (echResult[host] case final report?) ...[
+                Text('${uiTr(c, 'ECH 握手')} · ${describe(report['trace'])}'),
+                Text('${uiTr(c, '匿名列表')} · ${describe(report['feed'])}'),
+                Text([report['source'], report['protocol'], if (report['ms'] != null) "${report['ms']} ms"]
+                    .whereType<String>().join(' · ')),
+                if (report['feedSource'] != null && report['source'] != report['feedSource'])
+                  Text("${uiTr(c, '列表路由')} · ${report['feedSource']}"),
+              ],
+              accessSummary(host),
+              SelectableText('https://$host/cdn-cgi/trace\nhttps://$host${host == 'linux.do' ? '/latest.json' : '/?tab=all'}',
+                  style: Theme.of(c).textTheme.bodySmall),
+              const SizedBox(height: 12),
+            ],
+            const UiText('ECH 检测不携带 Cookie。匿名访问需要验证时，应用仍可能正常读帖。账号和应用列表显示最近一次实际检查结果，不额外请求。'),
+            const SizedBox(height: 8),
+            const UiText('安全 DNS：Google、Cloudflare、阿里。查询论坛域名的 HTTPS 和 A 记录，尝试通过 ECH 连接。'),
+            const SizedBox(height: 8),
+            const UiText('LINUX DO 的 DNS 配置或连接失败时，会尝试 Atlas 公开路由。'),
+            const SelectableText('https://atlas.1molchuan.top/v1/routes'),
+          ]),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(c),
-            child: const UiText('知道了'),
-          ),
-        ],
+        actions: [TextButton(onPressed: () => Navigator.pop(c), child: const UiText('知道了'))],
       ),
     );
   }
 
-  Widget echCard(BuildContext context, AppPreferences prefs) {
-    final scheme = Theme.of(context).colorScheme;
-    Widget status(String name, String host) {
-      final bool? success = echResult?[host] as bool?;
-      return Row(mainAxisSize: MainAxisSize.min, children: [
-        Text('$name  '),
-        Icon(
-            success == null
-                ? Icons.remove_circle_outline
-                : success
-                    ? Icons.check_circle_outline
-                    : Icons.error_outline,
-            size: 16,
-            color: success == null
-                ? scheme.outline
-                : success
-                    ? scheme.primary
-                    : scheme.error),
-        const SizedBox(width: 6),
-        UiText(checkingEch
-            ? '检测中…'
-            : success == null
-                ? '未检测'
-                : success
-                    ? 'ECH 连接成功'
-                    : '连接失败'),
-      ]);
+  Future<void> chooseMode(String host, EchMode current) async {
+    final choice = await showModalBottomSheet<EchMode>(
+        context: context, showDragHandle: true,
+        builder: (c) => SafeArea(child: SingleChildScrollView(child: Column(
+            mainAxisSize: MainAxisSize.min, children: [
+          Text(hosts[host]!, style: Theme.of(c).textTheme.titleMedium),
+          for (final mode in EchMode.values)
+            ListTile(
+                title: UiText(mode.label),
+                subtitle: UiText(mode.description),
+                trailing: mode == current ? const Icon(Icons.check) : null,
+                onTap: () => Navigator.pop(c, mode)),
+          const Padding(padding: EdgeInsets.all(16),
+              child: UiText('登录和验证网页使用系统网络。')),
+        ]))));
+    if (choice == null || choice == current || !mounted) return;
+    final prefs = AppPreferences.instance;
+    if (host == 'linux.do') {
+      prefs.echLinux = choice;
+    } else {
+      prefs.echV2 = choice;
     }
+    await persist(context);
+  }
 
-    return Card(
-      margin: EdgeInsets.zero,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 0, 12, 0),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            secondary: const Icon(Icons.security_outlined),
-            title: const UiText('ECH 连接'),
-            value: prefs.echEnabled,
-            onChanged: (value) async {
-              prefs.echEnabled = value;
-              await persist(context);
-              if (value && mounted) checkEch();
-            },
-          ),
-          Wrap(spacing: 16, runSpacing: 4, children: [
-            status('V2EX', 'www.v2ex.com'),
-            status('LINUX DO', 'linux.do'),
-          ]),
-          if (echCheckedAt != null) ...[
-            const SizedBox(height: 4),
-            Text(
-                '${uiTr(context, '上次检测')} ${TimeOfDay.fromDateTime(echCheckedAt!).format(context)}',
-                style: Theme.of(context).textTheme.bodySmall),
-          ],
-          Row(children: [
-            TextButton.icon(
-                onPressed: checkingEch ? null : checkEch,
-                icon: checkingEch
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2))
-                    : const Icon(Icons.refresh, size: 18),
-                label: const UiText('重新检测')),
-            TextButton(onPressed: showEchDetails, child: const UiText('检测详情')),
-          ]),
+  Widget forumNetwork(String host, EchMode mode) {
+    final report = echResult[host];
+    final trace = report?['trace'];
+    final feed = report?['feed'];
+    final ok = trace == 'ok' && feed == 'ok';
+    final status = report == null ? uiTr(context, '检测中…')
+        : ok ? uiTr(context, '匿名列表可读')
+        : trace != 'ok' ? describe(trace)
+        : '${uiTr(context, '握手通过')} · ${uiTr(context,'匿名列表')} · ${describe(feed)}';
+    return InkWell(
+      onTap: () => chooseMode(host, mode),
+      child: Padding(padding: const EdgeInsets.symmetric(vertical: 9),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Expanded(child: Text(hosts[host]!, style: Theme.of(context).textTheme.titleSmall)),
+          UiText(mode.label),
+          const Icon(Icons.chevron_right, size: 18),
         ]),
-      ),
+        if (report != null || checkingEch)
+          Padding(padding: const EdgeInsets.only(top: 4),
+              child: Text([status, if (report?['ms'] != null) "${report!['ms']} ms"].join(' · '),
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: report != null && !ok && feed!='challenge' ? Theme.of(context).colorScheme.error : null))),
+        if(report!=null || Session.feedResults.containsKey(host)) accessSummary(host),
+      ])),
     );
   }
+
+  Widget echCard(BuildContext context, AppPreferences prefs) => Card(
+      margin: EdgeInsets.zero,
+      child: Padding(padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        forumNetwork('www.v2ex.com', prefs.echV2),
+        const Divider(height: 1),
+        forumNetwork('linux.do', prefs.echLinux),
+        if (echCheckedAt != null)
+          Text('${uiTr(context, '上次检测')} ${TimeOfDay.fromDateTime(echCheckedAt!).format(context)}',
+              style: Theme.of(context).textTheme.bodySmall),
+        Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
+          TextButton.icon(
+              onPressed: checkingEch ? null : checkEch,
+              icon: checkingEch
+                  ? const SizedBox.square(dimension: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.refresh, size: 18),
+              label: const UiText('检测 ECH 连接')),
+          TextButton(onPressed: checkingEch ? null : showEchDetails,
+              child: const UiText('检测详情')),
+        ]),
+      ])));
 
   Future<void> resetApplication(BuildContext context) async {
     final confirmed = await showDialog<bool>(
@@ -569,6 +687,13 @@ class _SettingsPageState extends State<SettingsPage> {
                   sectionTitle(context, '网络连接'),
                   echCard(context, prefs),
                   ListTile(
+                    leading: const Icon(Icons.manage_search_outlined),
+                    title: const UiText('网络与登录诊断'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => Navigator.push(context, MaterialPageRoute<void>(
+                        builder: (_) => const LoginDiagnosticsPage())),
+                  ),
+                  ListTile(
                     leading: const Icon(Icons.add_photo_alternate_outlined),
                     title: const UiText('V2EX 图片上传 · Imgur'),
                     onTap: () => configureImgur(context),
@@ -642,7 +767,8 @@ class _SettingsPageState extends State<SettingsPage> {
                             constraints: const BoxConstraints(maxWidth: 208),
                             child: Row(children: [
                               for (final entry in {
-                                0xff27675d: '青绿',
+                                AppPreferences.plainWhite: '简白',
+                                AppPreferences.teal: '青绿',
                                 0xff355bb3: '蓝色',
                                 0xff7954a1: '紫色',
                                 0xffa65627: '橙色',
@@ -661,13 +787,16 @@ class _SettingsPageState extends State<SettingsPage> {
                                         height: 48,
                                         child: ExcludeSemantics(
                                           child: Center(
-                                            child: CircleAvatar(
-                                              radius: 14,
-                                              backgroundColor: Color(entry.key),
+                                            child: Container(
+                                              width: 28, height: 28,
+                                              decoration: BoxDecoration(
+                                                shape: BoxShape.circle,
+                                                color: Color(entry.key),
+                                                border: Border.all(color: Theme.of(context).colorScheme.outlineVariant)),
                                               child: prefs.accent == entry.key
-                                                  ? const Icon(Icons.check,
+                                                  ? Icon(Icons.check,
                                                       size: 19,
-                                                      color: Colors.white)
+                                                      color: entry.key == AppPreferences.plainWhite ? Colors.black87 : Colors.white)
                                                   : null,
                                             ),
                                           ),
@@ -726,6 +855,23 @@ class _SettingsPageState extends State<SettingsPage> {
                           ),
                       ],
                     ),
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.cleaning_services_outlined),
+                    title: const UiText('清理阅读缓存'),
+                    subtitle: const UiText('保留登录、草稿和阅读记录'),
+                    trailing:Text('${((ImageStore.instance.bytes+ReaderStore.instance.feedBytes)/1048576).toStringAsFixed(1)} MB'),
+                    onTap: () async {
+                      AvatarLoader.clear();
+                      PaintingBinding.instance.imageCache.clear();
+                      ReaderStore.instance.invalidate('');
+                      await ImageStore.instance.clear();
+                      await ReaderStore.instance.flushed;
+                      if(!mounted || !context.mounted)return;
+                      setState(() {});
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content:UiText('阅读缓存已清理')));
+                    },
                   ),
                   ListTile(
                     leading: const Icon(Icons.restart_alt),

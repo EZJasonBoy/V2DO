@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'account.dart';
 import 'forum.dart';
 import 'profile.dart';
+import 'session.dart';
 import 'main.dart'
     show TopicPage, UserAvatar, ForumIcon, TimeLabel, authenticate;
 import 'site_view.dart';
@@ -43,6 +44,13 @@ class _ProfilePageState extends State<ProfilePage> {
   int page = 0, generation = 0;
   bool busy = false, more = false;
   String? error;
+  String? accessAction;
+  Future<void> verify() async {
+    if(!await authenticate(context, widget.forum)) return;
+    if (!mounted) return;
+    setState(() => profile = ProfileService(widget.forum).member(widget.username));
+    await load(reset: true);
+  }
   bool get own =>
       Accounts.states[Accounts.index(widget.forum)].value.account?.username
           .toLowerCase() ==
@@ -72,7 +80,10 @@ class _ProfilePageState extends State<ProfilePage> {
           page = next;
         });
     } catch (e) {
-      if (mounted && token == generation) setState(() => error = e.toString());
+      if (mounted && token == generation) setState(() {
+        error = e.toString();
+        accessAction = ForumError.actionFor(e);
+      });
     } finally {
       if (mounted && token == generation) setState(() => busy = false);
     }
@@ -97,7 +108,9 @@ class _ProfilePageState extends State<ProfilePage> {
               if (s.hasError)
                 return ListTile(
                     title: UiText(s.error.toString()),
-                    trailing: IconButton(
+                    trailing: ForumError.actionFor(s.error) != null
+                        ? TextButton(onPressed: verify, child: UiText(ForumError.actionFor(s.error)!))
+                        : IconButton(
                         onPressed: () => setState(() => profile =
                             ProfileService(widget.forum)
                                 .member(widget.username)),
@@ -182,12 +195,9 @@ class _ProfilePageState extends State<ProfilePage> {
                   TextButton(
                       onPressed: () => load(reset: true),
                       child: const UiText('重试')),
-                  TextButton(
-                      onPressed: () async {
-                        await authenticate(context, widget.forum);
-                        if (mounted) load(reset: true);
-                      },
-                      child: const UiText('登录 / 验证'))
+                  if (accessAction != null) TextButton(
+                      onPressed: verify,
+                      child: UiText(accessAction!))
                 ])
               ])),
         Expanded(

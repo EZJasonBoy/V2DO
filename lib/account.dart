@@ -1,29 +1,37 @@
 import 'package:flutter/foundation.dart';
 import 'dart:convert';
 import 'package:html/parser.dart' as html;
+import 'package:html/dom.dart' show Document;
 import 'forum.dart';
 import 'session.dart';
 
 class ForumAccount {
   final String username, avatar, logoutPath;
-  const ForumAccount(this.username, this.avatar, {this.logoutPath = ''});
+  final int? unreadCount;
+  const ForumAccount(this.username, this.avatar, {this.logoutPath = '', this.unreadCount});
 }
 
 class AccountService {
   final Forum forum;
   const AccountService(this.forum);
 
-  Future<ForumAccount?> current() async {
+  Future<ForumAccount?> current({bool allowRecovery = true}) async {
     if (forum.discourse) {
-      final response = await forum.get('/session/current.json');
-      if (response.status == 404 || response.status == 401) return null;
-      checkResponse(response);
-      dynamic data;
-      try {
-        data = jsonDecode(response.body);
-      } catch (_) {
+      const path = '/session/current.json';
+      final response = !allowRecovery && forum.transport == Session.request
+          ? await Session.request(forum.url(path),
+              headers: const {'Accept': 'application/json'}, allowRecovery: false)
+          : await forum.get(path);
+      if (response.status == 404 || response.status == 401) {
+        final Object? error = _jsonObject(response.body);
+        if (error is Map &&
+            (response.status == 401 || error['error_type'] == 'not_found')) {
+          return null;
+        }
         throw const ForumError('暂时无法读取账号信息，请稍后重试');
       }
+      checkResponse(response);
+      final data = _jsonObject(response.body);
       if (data is! Map || !data.containsKey('current_user')) {
         throw const ForumError('账号接口暂未返回有效数据');
       }
@@ -35,11 +43,24 @@ class AccountService {
         throw const ForumError('账号接口暂未返回有效数据');
       }
       return ForumAccount(
-          user['username'] as String, forum.avatarUrl(user['avatar_template']));
+          user['username'] as String, forum.avatarUrl(user['avatar_template']),
+          unreadCount: discourseUnreadCount(user));
     }
     final response = await forum.get('/');
     checkResponse(response);
     return parseV2(response.body);
+  }
+
+  static int discourseUnreadCount(Map user) =>
+      (int.tryParse('${user['unread_notifications']}') ?? 0) +
+      (int.tryParse('${user['unread_high_priority_notifications']}') ?? 0);
+
+  static Object? _jsonObject(String body) {
+    try {
+      return jsonDecode(body);
+    } on FormatException {
+      return null;
+    }
   }
 
   ForumAccount? parseV2(String body) {
@@ -47,9 +68,21 @@ class AccountService {
     final member = doc.querySelector(
         '#menu-body a[href^="/member/"], .tools a[href^="/member/"]');
     if (member == null) {
-      if (doc.querySelector(
-              '#menu-body a[href="/signin"], .tools a[href="/signin"]') !=
-          null) return null;
+      final guest = doc
+          .querySelectorAll('#menu-body a[href], .tools a[href]')
+          .any((link) {
+        final uri = Uri.tryParse(link.attributes['href']!);
+        if (uri == null) return false;
+        final target = forum.url('/').resolveUri(uri);
+        return target.scheme == 'https' &&
+            const {
+              'v2ex.com',
+              'www.v2ex.com',
+              'edge.v2ex.com',
+            }.contains(target.host) &&
+            target.path == '/signin';
+      });
+      if (guest) return null;
       throw const ForumError('无法确认登录状态，请刷新或完成验证');
     }
     final username =
@@ -59,7 +92,26 @@ class AccountService {
     final logout =
         RegExp(r'''/signout\?once=\d+''').firstMatch(body)?.group(0) ?? '';
     return ForumAccount(username, forum.avatarUrl(avatar?.attributes['src']),
-        logoutPath: logout);
+        logoutPath: logout, unreadCount: v2Unread(doc));
+  }
+
+  static int? v2Unread(Document doc) {
+    for (final link in doc.querySelectorAll('a[href]')) {
+      final uri = Uri.tryParse(link.attributes['href'] ?? '');
+      if (uri == null || uri.path != '/notifications') continue;
+      final label = [
+        link.text,
+        link.attributes['title'],
+        link.attributes['aria-label'],
+        link.attributes['data-count']
+      ].whereType<String>().join(' ');
+      final match = RegExp(r'\d[\d,]*').firstMatch(label);
+      if (match != null)
+        return int.tryParse(match.group(0)!.replaceAll(',', ''));
+    }
+    final title = doc.querySelector('title')?.text ?? '';
+    final titleCount = RegExp(r'^\s*\((\d+)\)').firstMatch(title);
+    return titleCount == null ? null : int.tryParse(titleCount.group(1)!);
   }
 
   Future<void> logout() async {
@@ -87,7 +139,9 @@ class AccountService {
       if (![200, 302, 303].contains(response.status))
         throw const ForumError('退出未成功，请重试');
     }
-    if (await current() != null) throw const ForumError('退出状态未确认，请重试');
+    if (await current(allowRecovery: false) != null) {
+      throw const ForumError('退出状态未确认，请重试');
+    }
   }
 }
 
@@ -96,8 +150,10 @@ class AccountState {
   final bool loading;
   final String? error;
   final bool needsLogin, verified;
+  final int? failedNetwork;
   const AccountState(
       {this.account,
+      this.failedNetwork,
       this.loading = false,
       this.error,
       this.needsLogin = false,
@@ -150,10 +206,12 @@ class Accounts {
   }
 
   static int index(Forum forum) => forum.discourse ? 1 : 0;
-  static Future<void> refresh(Forum forum) async {
+  static Future<void> refresh(Forum forum, {bool afterLogin = false,
+      String? expectedUser}) async {
     final i = index(forum);
-    if (_inFlight[i] != null) return _inFlight[i];
-    final task = _refresh(forum);
+    if (!afterLogin && _inFlight[i] != null) return _inFlight[i];
+    if (afterLogin && forum.discourse) Session.linuxSessionChanged();
+    final task = _refresh(forum, expectedUser: expectedUser);
     _inFlight[i] = task;
     try {
       await task;
@@ -162,7 +220,40 @@ class Accounts {
     }
   }
 
-  static Future<void> _refresh(Forum forum) async {
+  static Future<ForumAccount> _confirmLinuxLogin(
+      Forum forum, String expectedUser, int token) async {
+    final service = AccountService(forum);
+    const delays = [0, 600, 1400];
+    for (final delay in delays) {
+      if (delay > 0) await Future<void>.delayed(Duration(milliseconds: delay));
+      if (_generation[1] != token) break;
+      final attempt = delays.indexOf(delay) + 1;
+      final elapsed = Stopwatch()..start();
+      try {
+        final account = await service.current(allowRecovery: false).timeout(
+            const Duration(seconds: 12),
+            onTimeout: () => throw const ForumError('网页已登录，应用暂未同步，请重试'));
+        if (account != null &&
+            account.username.toLowerCase() == expectedUser.toLowerCase()) {
+          Session.loginEvent('confirm', 'ok', attempt: attempt, ms: elapsed.elapsedMilliseconds);
+          return account;
+        }
+        Session.loginEvent('confirm', account == null ? 'guest' : 'mismatch',
+            attempt: attempt, ms: elapsed.elapsedMilliseconds);
+      } on ForumError catch (error) {
+        final reason = error.rateLimited ? 'limited'
+            : error.message == '网页已登录，应用暂未同步，请重试' ? 'timeout' : 'failed';
+        Session.loginEvent('confirm', reason, attempt: attempt, ms: elapsed.elapsedMilliseconds);
+        if (error.rateLimited ||
+            error.message == '网页已登录，应用暂未同步，请重试' ||
+            delay == delays.last) rethrow;
+      }
+    }
+    throw const ForumError('网页已登录，应用暂未同步，请重试');
+  }
+
+  static Future<void> _refresh(Forum forum, {String? expectedUser}) async {
+    final epoch=Session.networkEpoch.value;
     final i = index(forum), token = ++_generation[index(forum)];
     final previous = states[i].value;
     states[i].value = AccountState(
@@ -171,21 +262,29 @@ class Accounts {
         needsLogin: previous.needsLogin,
         verified: previous.verified);
     try {
-      final account = await AccountService(forum).current();
+      final account = expectedUser != null && forum.discourse
+          ? await _confirmLinuxLogin(forum, expectedUser, token)
+          : await AccountService(forum).current();
       if (token == _generation[i]) {
+        if (forum.discourse) Session.loginEvent('state', account == null ? 'guest' : 'signedIn');
         states[i].value = AccountState(
             account: account,
             verified: true,
-            needsLogin: account == null && previous.account != null);
+            needsLogin: account == null && (previous.account != null || previous.needsLogin));
         await _save();
       }
     } catch (e) {
-      if (token == _generation[i])
+      if (token == _generation[i]) {
+        if (forum.discourse) {
+          Session.loginEvent('state', previous.account == null ? 'unverified' : 'retained');
+        }
         states[i].value = AccountState(
             account: previous.account,
             error: e.toString(),
+            failedNetwork:e is ForumError && e.retryOnNetworkChange ? epoch : null,
             needsLogin:
-                previous.needsLogin || (e is ForumError && e.needsLogin));
+                previous.needsLogin || (previous.account == null && e is ForumError && e.needsLogin));
+      }
     }
   }
 
@@ -194,6 +293,7 @@ class Accounts {
     ++_generation[i];
     _inFlight[i] = null;
     await AccountService(forum).logout();
+    if (forum.discourse) Session.linuxSessionChanged();
     ++_generation[i];
     _inFlight[i] = null;
     states[i].value = const AccountState(verified: true);

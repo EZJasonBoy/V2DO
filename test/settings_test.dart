@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -26,6 +27,36 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
+  testWidgets('ECH reports each forum independently and a stalled check can retry', (tester) async {
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final linux = Completer<Map<String, Object>>();
+    final hosts = <String>[];
+    messenger.setMockMethodCallHandler(AppPreferences.channel, (call) async {
+      if (call.method != 'echCheckHost') return null;
+      final host = call.arguments['host'] as String;
+      hosts.add(host);
+      return host == 'linux.do' ? linux.future : {'trace':'ok','feed':'ok','ms':105};
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(AppPreferences.channel, null));
+    await tester.pumpWidget(const MaterialApp(home: SettingsPage()));
+    await tester.ensureVisible(find.text('检测 ECH 连接'));
+    await tester.tap(find.text('检测 ECH 连接'));
+    await tester.pump();
+    expect(hosts, ['www.v2ex.com', 'linux.do']);
+    expect(find.text('匿名列表可读 · 105 ms'), findsOneWidget);
+    expect(find.text('检测中…'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 36));
+    await tester.pump();
+    expect(find.text('检测超时'), findsOneWidget);
+    linux.complete({'trace':'ok','feed':'challenge','source':'Atlas'});
+    await tester.pump();
+    expect(find.text('检测超时'), findsOneWidget);
+    await tester.ensureVisible(find.text('检测 ECH 连接'));
+    await tester.tap(find.text('检测 ECH 连接'));
+    await tester.pump();
+    expect(find.text('匿名列表可读 · 105 ms'), findsOneWidget);
+    expect(find.text('握手通过 · 匿名列表 · 需要网站验证'), findsOneWidget);
+  });
   testWidgets('Reset only invokes native clear after explicit confirmation',
       (tester) async {
     var resets = 0;
@@ -36,6 +67,9 @@ void main() {
     });
     await tester.pumpWidget(const MaterialApp(home: SettingsPage()));
     await tester.scrollUntilVisible(find.text('重置应用'), 400);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('重置应用'));
+      await tester.pumpAndSettle();
     await tester.tap(find.text('重置应用'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('取消'));
@@ -107,12 +141,18 @@ void main() {
     });
     final prefs = AppPreferences();
     await prefs.load();
-    expect(prefs.echEnabled, false);
-    prefs.echEnabled = true;
+    expect(prefs.echV2, EchMode.system);
+    expect(prefs.echLinux, EchMode.system);
+    stored['echEnabled'] = true;
+    await prefs.load();
+    expect(prefs.echV2, EchMode.strict);
+    expect(prefs.echLinux, EchMode.strict);
+    prefs.echLinux = EchMode.prefer;
     await prefs.save();
     final restored = AppPreferences();
     await restored.load();
-    expect(restored.echEnabled, true);
+    expect(restored.echV2, EchMode.strict);
+    expect(restored.echLinux, EchMode.prefer);
     messenger.setMockMethodCallHandler(AppPreferences.channel, null);
   });
   test('Language defaults to Chinese and persists English', () async {
@@ -232,13 +272,38 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     });
   }
+  test('Plain theme migrates old defaults and persists other colors', () async {
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var stored = <String, dynamic>{};
+    messenger.setMockMethodCallHandler(AppPreferences.channel, (call) async {
+      if (call.method == 'getPreferences') return stored;
+      if (call.method == 'setPreferences') stored = Map<String, dynamic>.from(call.arguments as Map);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(AppPreferences.channel, null));
+    final prefs = AppPreferences();
+    await prefs.load();
+    expect(prefs.isPlain, true);
+    expect(prefs.themeFor(Brightness.light).scaffoldBackgroundColor, Colors.white);
+    expect(prefs.themeFor(Brightness.dark).scaffoldBackgroundColor, const Color(0xff181818));
+    stored['accent'] = AppPreferences.teal;
+    await prefs.load();
+    expect(prefs.isPlain, true);
+    stored['accent'] = 0xff7954a1;
+    await prefs.load();
+    expect(prefs.accent, 0xff7954a1);
+    prefs.accent = AppPreferences.teal;
+    await prefs.save();
+    await prefs.load();
+    expect(prefs.accent, AppPreferences.teal);
+  });
   test('Appearance preferences restore Android signed ARGB and theme mode',
       () async {
     const channel = MethodChannel('dualforum/session');
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'getPreferences')
-        return {'theme': 'dark', 'accent': -14194851, 'autoUpdate': false};
+        return {'theme': 'dark', 'accent': -14194851, 'accentChosen': true, 'autoUpdate': false};
       return null;
     });
     final preferences = AppPreferences();

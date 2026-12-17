@@ -1,7 +1,7 @@
 name: forum_app
 description: Android-first multi-forum reading prototype.
 publish_to: none
-version: 0.20.15+55
+version: 0.20.16+71
 environment:
   sdk: '>=3.4.0 <4.0.0'
 dependencies:
@@ -10,7 +10,9 @@ dependencies:
   flutter_localizations:
     sdk: flutter
   http: ^1.2.2
+  crypto: ^3.0.7
   html: ^0.15.6
+  markdown: ^7.3.0
   flutter_widget_from_html_core: ^0.16.0
   url_launcher: ^6.3.1
   webview_flutter: ^4.14.1
